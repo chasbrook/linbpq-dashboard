@@ -1,0 +1,5 @@
+docker-compose.single.yml
+__pycache__/
+*.db
+data/
+demo-data/

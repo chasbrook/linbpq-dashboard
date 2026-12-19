@@ -1,0 +1,4 @@
+// LinBPQ: snapshot LinBPQ config+mail before any linbpq upgrade, check it afterwards.
+// Installed by bpq-guard. Remove this file to disable.
+DPkg::Pre-Install-Pkgs { "if [ -x /usr/local/sbin/bpq-guard ]; then /usr/local/sbin/bpq-guard apt-pre; else cat >/dev/null; fi"; };
+DPkg::Post-Invoke { "[ ! -x /usr/local/sbin/bpq-guard ] || /usr/local/sbin/bpq-guard apt-post || true"; };

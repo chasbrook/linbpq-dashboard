@@ -1,0 +1,41 @@
+#!/bin/bash
+# bpq-update: upgrade only LinBPQ, safely.
+#   sudo bpq-update          check for a new linbpq, ask, then upgrade it
+#   sudo bpq-update -y       same without asking
+#   bpq-update --status      installed vs available version, last snapshot and check
+# The apt hook (bpq-guard) takes the pre-upgrade snapshot and runs the check afterwards.
+# Your /etc/bpq32.cfg is always kept (--force-confold), never swapped for the sample.
+set -u
+yes=0
+case "${1:-}" in
+  -y|--yes) yes=1 ;;
+  --status)
+    echo "Installed: $(dpkg-query -W -f='${Version}' linbpq 2>/dev/null)"
+    echo "Available: $(apt-cache policy linbpq 2>/dev/null | awk '/Candidate:/{print $2}') (as of the last apt update)"
+    [ -r /var/lib/bpq-guard/last ] && echo "Last snapshot: $(grep -E '^(when|file)=' /var/lib/bpq-guard/last | cut -d= -f2 | tr '\n' ' ')"
+    [ -r /var/lib/bpq-guard/last-check ] && echo "Last check: $(cat /var/lib/bpq-guard/last-check)"
+    exit 0 ;;
+  "") ;;
+  *) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
+[ "$(id -u)" = 0 ] || { echo "Run with sudo: sudo bpq-update"; exit 1; }
+[ -f /etc/apt/apt.conf.d/80bpq-guard ] || { echo "The bpq-guard apt hook is missing; not upgrading."; exit 1; }
+echo "Refreshing package lists..."
+apt-get update -qq || { echo "apt-get update failed"; exit 1; }
+cur=$(dpkg-query -W -f='${Version}' linbpq 2>/dev/null)
+cand=$(apt-cache policy linbpq | awk '/Candidate:/{print $2}')
+echo "Installed: $cur"
+echo "Available: $cand"
+if [ -z "$cand" ] || [ "$cand" = "(none)" ] || [ "$cand" = "$cur" ]; then echo "LinBPQ is up to date."; exit 0; fi
+mountpoint -q /mnt/usbbackup || echo "NOTE: USB stick not mounted; the snapshot will go on the SD card."
+echo "The node will stop for a few seconds for the snapshot, then restart on the new version."
+if [ "$yes" = 0 ]; then read -r -p "Upgrade linbpq to $cand? [y/N] " a; case "$a" in y|Y|yes) ;; *) echo "Not upgraded."; exit 0 ;; esac; fi
+DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade \
+  -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold linbpq
+rc=$?
+echo
+[ "$rc" = 0 ] || { echo "apt-get reported an error ($rc). Your snapshot list:"; bpq-guard list; exit "$rc"; }
+last=$(cat /var/lib/bpq-guard/last-check 2>/dev/null)
+echo "Result: ${last:-no check recorded}"
+case "$last" in *" FAIL "*) exit 1 ;; esac
+exit 0

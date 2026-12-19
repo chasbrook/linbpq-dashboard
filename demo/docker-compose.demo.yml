@@ -1,0 +1,27 @@
+# Try the dashboard with a pretend node:  docker compose -f demo/docker-compose.demo.yml up
+# then open http://localhost:8090. Everything is fake; nothing talks to a real node.
+services:
+  mock:
+    image: python:3.12-slim
+    volumes:
+      - ./mock_linbpq.py:/mock.py:ro
+    command: ["python", "-u", "/mock.py"]
+  dashboard:
+    image: python:3.12-slim
+    depends_on: [mock]
+    ports:
+      - "8090:8080"
+    volumes:
+      - ../app.py:/app/app.py:ro
+      - ./seed_history.py:/app/seed_history.py:ro
+    environment:
+      BPQ_URL: "http://mock:8008"
+      NODE_NAME: "Q0DEMO"
+      NODE_USER: "SYSOP"
+      NODE_PASS: "demo"
+      BBS_USER: "Q4AAA"
+      BBS_PASS: "demo"
+      PERSONAL_CALLS: "Q4AAA,SYSOP"
+      POLL_SECONDS: "60"
+      DISPLAY_TZ: "UTC"
+    entrypoint: ["sh", "-c", "mkdir -p /data && python /app/seed_history.py /data/dashboard.db && exec python -u /app/app.py"]

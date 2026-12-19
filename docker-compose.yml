@@ -1,0 +1,95 @@
+# LinBPQ status dashboard.
+#   git clone this repository, edit the CHANGE_ME values below, then:  docker compose up -d
+#   Open http://<docker-host>:8090 on your LAN or VPN.
+# For a NAS Docker UI that wants a single pasted file (no clone), build one with
+#   python3 tools/make_single_compose.py   ->  docker-compose.single.yml
+# It reads from the node; the Mail and Control tabs act only after a confirm page.
+# Passwords: avoid the characters & ? % + and spaces, because LinBPQ's sign-in pages
+# don't decode them reliably.
+
+services:
+  linbpq-dashboard:
+    image: python:3.12-slim
+    container_name: linbpq-dashboard
+    restart: unless-stopped
+    ports:
+      - "8090:8080"
+    volumes:
+      - linbpq-dashboard-data:/data
+      - ./app.py:/app/app.py:ro
+    environment:
+      # --- the node
+      BPQ_URL: "http://192.168.1.50:8008"    # LinBPQ's web server (HTTPPORT= in bpq32.cfg)
+      NODE_NAME: "N0CALL"                    # your node call
+      # Node SYSOP login (a USER= line in bpq32.cfg marked SYSOP). Used for the BBS/Telnet
+      # logs (last users, forwarding sessions) and the forwarding queue.
+      NODE_USER: "CHANGE_ME"
+      NODE_PASS: "CHANGE_ME"
+      # Your own BBS login, used to list and read personal mail.
+      BBS_USER: "CHANGE_ME"
+      BBS_PASS: "CHANGE_ME"
+      PERSONAL_CALLS: "SYSOP"                # mail to these calls counts as yours (comma separated)
+      HIDE_HELD_NOTICES: "true"              # hide SYSTEM "Message N Held" notices
+      IP_PORT: "1"                           # port number of your BPQAXIP (internet) port
+      VHF_PORT: "5"                          # port number of your RF port
+      POLL_SECONDS: "120"
+      LOG_POLL_SECONDS: "900"                # BBS log read (each page hit is a Telnet-log line on the node)
+      MAIL_POLL_SECONDS: "600"               # full message list refresh
+      LOG_BACKFILL_DAYS: "14"                # days of logs read on first start
+      READ_TELNET_LOG: "false"               # only useful if users log in by Telnet
+      DISPLAY_TZ: "Europe/London"
+      BPQ_TZ: "Europe/London"                # the node's local time zone (Telnet log)
+      # --- alerts to an n8n (or any) webhook, sent only when a state changes
+      N8N_WEBHOOK_URL: ""                    # e.g. http://<n8n-host>:5678/webhook/linbpq
+      FAIL_THRESHOLD: "3"                    # failed polls in a row before "down" is sent
+      FWD_STALE_HOURS: "12"                  # queued mail + no session this long = stalled
+      NEIGHBOUR_WARN_MINUTES: "60"           # neighbour not heard this long = amber
+      NEIGHBOUR_DOWN_MINUTES: "180"          # not heard this long = red (idle links alone are fine)
+      ALERT_ON_LINKS: "false"                # also alert when a neighbour goes silent
+      # --- Raspberry Pi health tile (needs pi/stats on the Pi; blank = BPQ_URL host, port 8098)
+      PI_STATS_URL: ""
+      PI_TEMP_WARN: "70"
+      PI_TEMP_BAD: "80"
+      PI_DISK_WARN: "80"
+      PI_BACKUP_HOURS: "26"
+      # --- Mail tab: sends through LinBPQ's own SMTP server as BBS_USER
+      # (BBS Mail Mgmt > Configuration: SMTP Port, tick Enable Remote Access, restart LinBPQ)
+      MAIL_SMTP_PORT: "8025"
+      BULL_AREA: "GBR"                       # area used for a follow-up bulletin (TOPIC@AREA)
+      # --- optional: email a short notice of each new personal message (one way only)
+      EMAIL_FORWARD: "false"
+      SMTP_HOST: ""
+      SMTP_PORT: "587"
+      SMTP_SECURITY: "starttls"              # starttls (587) | ssl (465) | none
+      SMTP_USER: ""
+      SMTP_PASS: ""
+      SMTP_FROM: ""
+      EMAIL_TO: ""
+      SUMMARY_EMAIL_HOUR: ""                 # e.g. "07" = daily summary email at 07:00; blank = off
+      # --- Control tab: needs pi/control on the Pi (blank = BPQ_URL host, port 8099).
+      # Signs in with NODE_USER/NODE_PASS (falls back to BBS_USER/BBS_PASS).
+      PI_CONTROL_URL: ""
+      # --- Chat tab: joins the node's chat over its Telnet port while the page is open
+      CHAT_TELNET_PORT: "8010"               # TCPPORT= of the Telnet port in bpq32.cfg
+      CHAT_USER: ""                          # a Telnet USER= login to chat as; blank = NODE_USER
+      CHAT_PASS: ""
+      CHAT_NAME: ""                          # name given if the chat server asks (first time only)
+      CHAT_STAY_MIN: "10"
+      CHAT_ALWAYS: "false"
+      CHAT_HISTORY_MIN: "180"
+      # --- optional: Home Assistant, for a radio power reading and power-cycle button. Blank = off.
+      HA_URL: ""                             # e.g. http://homeassistant.local:8123
+      HA_TOKEN: ""                           # HA > profile > Security > Long-lived access tokens
+      HA_SWITCH: ""                          # e.g. switch.radio_psu
+      HA_POWER: ""                           # e.g. sensor.radio_psu_power
+      HA_CYCLE_SECONDS: "15"
+      HA_TX_WATTS: "20"                      # power above this counts as transmitting
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=5)"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+    command: ["python", "-u", "/app/app.py"]
+
+volumes:
+  linbpq-dashboard-data:

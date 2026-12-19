@@ -1,0 +1,184 @@
+#!/bin/bash
+# bpq-guard: safety net for LinBPQ package upgrades on a LinBPQ node.
+#   bpq-guard snapshot [why]   stop linbpq, tar config+data to a timestamped pre-upgrade file, restart
+#   bpq-guard check [--wait]   compare config/mail/data now against the last snapshot
+#   bpq-guard list             show pre-upgrade snapshots
+#   bpq-guard restore [FILE]   put config+data back from a snapshot (default: newest)
+#   bpq-guard apt-pre|apt-post called by apt (/etc/apt/apt.conf.d/80bpq-guard)
+# Pre-upgrade snapshots live in /mnt/usbbackup/pre-upgrade (newest $KEEP kept), separate from
+# the nightly 7-day bpq-<Weekday>.tgz. Logs: journalctl -t bpq-guard
+set -u
+UNIT=linbpq
+CFG=/etc/bpq32.cfg
+DATA=/opt/oarc/bpq
+USB=/mnt/usbbackup
+USBDIR=$USB/pre-upgrade
+SDDIR=/var/backups/bpq-pre-upgrade
+STATE=/var/lib/bpq-guard
+PENDING=/run/bpq-guard.pending
+KEEP=${BPQ_GUARD_KEEP:-5}
+
+log()  { logger -t bpq-guard -- "$*" 2>/dev/null; echo "bpq-guard: $*"; }
+die()  { log "ERROR: $*"; exit 1; }
+need_root() { [ "$(id -u)" = 0 ] || die "run with sudo"; }
+pkgver() { dpkg-query -W -f='${Version}' linbpq 2>/dev/null || echo none; }
+msgcount() { find "$DATA/Mail" -maxdepth 1 -name 'm_*.mes' 2>/dev/null | wc -l; }
+fsize() { stat -c %s "$1" 2>/dev/null || echo 0; }
+destdir() { if mountpoint -q "$USB"; then echo "$USBDIR"; else echo "$SDDIR"; fi; }
+
+snapshot() {
+  need_root
+  local why=${1:-manual} ver ts safe dir out tmp running=0 rc
+  umask 077   # bpq32.cfg holds passwords
+  ver=$(pkgver); ts=$(date +%Y%m%d-%H%M%S)
+  safe=$(printf %s "$ver" | tr -c 'A-Za-z0-9._-' '_')
+  dir=$(destdir); mkdir -p "$dir" "$STATE" || die "cannot create $dir"
+  [ "$dir" = "$SDDIR" ] && log "WARNING: USB stick not mounted, snapshot goes on the SD card ($SDDIR)"
+  [ -f "$CFG" ] || die "$CFG missing, nothing to snapshot"
+  [ -d "$DATA" ] || die "$DATA missing, nothing to snapshot"
+  out="$dir/bpq-pre-$safe-$ts.tgz"; tmp="$out.part"
+  local paths="etc/bpq32.cfg ${DATA#/} etc/apt/sources.list.d"
+  systemctl is-active -q "$UNIT" && running=1
+  trap '[ "$running" = 1 ] && systemctl start "$UNIT"' EXIT
+  [ "$running" = 1 ] && systemctl stop "$UNIT"
+  # manifest taken with linbpq stopped, so it matches the tarball exactly
+  local cfgsum msgs dirmes
+  cfgsum=$(sha256sum "$CFG" | cut -d' ' -f1); msgs=$(msgcount); dirmes=$(fsize "$DATA/DIRMES.SYS")
+  tar -C / -czf "$tmp" $paths 2>/run/bpq-guard.err; rc=$?
+  [ "$running" = 1 ] && systemctl start "$UNIT"; running=0; trap - EXIT
+  if [ "$rc" -gt 1 ]; then rm -f "$tmp"; die "tar exit $rc: $(tail -n 3 /run/bpq-guard.err | tr '\n' ' ')"; fi
+  tar -tzf "$tmp" >/run/bpq-guard.list 2>/dev/null || { rm -f "$tmp"; die "snapshot unreadable, removed"; }
+  grep -qx 'etc/bpq32.cfg' /run/bpq-guard.list || { rm -f "$tmp"; die "snapshot lacks bpq32.cfg"; }
+  mv -f "$tmp" "$out" || die "cannot write $out"
+  {
+    echo "file=$out"; echo "when=$(date '+%Y-%m-%d %H:%M:%S %Z')"; echo "why=$why"
+    echo "version=$ver"; echo "cfgsum=$cfgsum"; echo "msgs=$msgs"; echo "dirmes=$dirmes"
+    echo "files=$(cd "$DATA" && find . -maxdepth 1 -type f -printf '%f ' | sort)"
+  } > "$STATE/last.tmp" && mv -f "$STATE/last.tmp" "$STATE/last"
+  cp -f "$STATE/last" "${out%.tgz}.txt" 2>/dev/null
+  sync
+  # prune: keep the newest $KEEP snapshots in this directory
+  ls -1t "$dir"/bpq-pre-*.tgz 2>/dev/null | tail -n +$((KEEP+1)) | while read -r old; do
+    rm -f "$old" "${old%.tgz}.txt"; done
+  log "OK snapshot $out ($(du -h "$out" | cut -f1), linbpq $ver, $msgs messages, why=$why)"
+}
+
+check() {
+  local wait=0; [ "${1:-}" = "--wait" ] && wait=1
+  [ -r "$STATE/last" ] || die "no snapshot recorded yet (run: sudo bpq-guard snapshot)"
+  local file when version cfgsum msgs dirmes files
+  # shellcheck disable=SC1090
+  eval "$(grep -E '^(file|when|version|cfgsum|msgs|dirmes|files)=' "$STATE/last" | sed "s/=\(.*\)/='\1'/")"
+  local fail=0 warn=0 now
+  ok()  { echo "  OK    $*"; }
+  bad() { echo "  FAIL  $*"; fail=1; }
+  wrn() { echo "  WARN  $*"; warn=1; }
+  echo "Checking against snapshot of $when (linbpq $version)"
+  now=$(pkgver); ok "linbpq package now $now"
+  if [ ! -f "$CFG" ]; then bad "$CFG is missing"
+  elif [ "$(sha256sum "$CFG" | cut -d' ' -f1)" = "$cfgsum" ]; then ok "bpq32.cfg unchanged"
+  else
+    if cmp -s "$CFG" /usr/share/doc/linbpq/examples/bpq32.cfg; then bad "bpq32.cfg has been replaced by the package's sample config"
+    else wrn "bpq32.cfg differs from the snapshot (fine if you edited it since)"; fi
+  fi
+  [ -f "$CFG.dpkg-new" ] && wrn "$CFG.dpkg-new exists (package offered a new sample config; yours was kept)"
+  [ -f "$CFG.dpkg-old" ] && bad "$CFG.dpkg-old exists: your config was REPLACED, yours is in .dpkg-old"
+  local own; own=$(stat -c '%U:%G %a' "$CFG" 2>/dev/null)
+  [ "$own" = "root:linbpq 640" ] && ok "bpq32.cfg owner/mode $own" || wrn "bpq32.cfg owner/mode is '$own', expected 'root:linbpq 640'"
+  if [ ! -d "$DATA" ]; then bad "$DATA is missing"; else
+    local m d; m=$(msgcount); d=$(fsize "$DATA/DIRMES.SYS")
+    if [ "$d" -eq 0 ]; then bad "DIRMES.SYS (message index) missing or empty"
+    elif [ "$dirmes" -gt 0 ] && [ "$d" -lt $((dirmes/2)) ]; then bad "DIRMES.SYS shrank from $dirmes to $d bytes"
+    else ok "DIRMES.SYS present ($d bytes, was $dirmes)"; fi
+    if [ "$msgs" -gt 0 ] && [ "$m" -lt $((msgs*9/10)) ]; then bad "message files dropped from $msgs to $m"
+    else ok "message files: $m (was $msgs)"; fi
+    local f missing=""
+    for f in $files; do [ -e "$DATA/$f" ] || missing="$missing $f"; done
+    [ -z "$missing" ] && ok "all data files still present" || bad "data files missing:$missing"
+  fi
+  if [ "$wait" = 1 ]; then
+    local i; for i in $(seq 1 30); do systemctl is-active -q "$UNIT" && break; sleep 1; done
+    sleep 10   # make sure it stays up rather than crash-looping
+  fi
+  if systemctl is-active -q "$UNIT"; then ok "linbpq service running"; else bad "linbpq service is not running (journalctl -u linbpq -n 50)"; fi
+  local port; port=$(grep -iE '^[[:space:]]*HTTPPORT[[:space:]]*=' "$CFG" 2>/dev/null | head -1 | tr -dc '0-9')
+  if [ -n "$port" ] && command -v curl >/dev/null; then
+    if curl -s -m 5 -o /dev/null "http://127.0.0.1:$port/"; then ok "web interface answers on port $port"
+    else bad "web interface not answering on port $port"; fi
+  fi
+  local result=OK; [ "$warn" = 1 ] && result=WARN; [ "$fail" = 1 ] && result=FAIL
+  mkdir -p "$STATE" 2>/dev/null && echo "$(date '+%Y-%m-%d %H:%M:%S') $result linbpq $now (snapshot $file)" > "$STATE/last-check" 2>/dev/null
+  log "check $result (linbpq $now)"
+  if [ "$fail" = 1 ]; then
+    echo
+    echo "  To put the config and mail back as they were:  sudo bpq-guard restore"
+    echo "  Snapshot: $file"
+    return 1
+  fi
+}
+
+list() {
+  local d f; for d in "$USBDIR" "$SDDIR"; do
+    ls -1t "$d"/bpq-pre-*.tgz 2>/dev/null | while read -r f; do
+      printf '%-70s %6s  %s\n' "$f" "$(du -h "$f" | cut -f1)" "$(grep -E '^(why|msgs)=' "${f%.tgz}.txt" 2>/dev/null | tr '\n' ' ')"
+    done; done
+  [ -r "$STATE/last-check" ] && echo "Last check: $(cat "$STATE/last-check")"
+}
+
+restore() {
+  need_root
+  local snap=${1:-} yes=0
+  [ "$snap" = "--yes" ] && { snap=${2:-}; yes=1; }; [ "${2:-}" = "--yes" ] && yes=1
+  if [ -z "$snap" ]; then snap=$(ls -1t "$USBDIR"/bpq-pre-*.tgz "$SDDIR"/bpq-pre-*.tgz 2>/dev/null | head -1); fi
+  [ -n "$snap" ] && [ -f "$snap" ] || die "no snapshot found (give a path, see: bpq-guard list)"
+  tar -tzf "$snap" etc/bpq32.cfg >/dev/null 2>&1 || die "$snap is not a valid snapshot"
+  echo "Restore from: $snap"; cat "${snap%.tgz}.txt" 2>/dev/null | grep -E '^(when|version|msgs)=' | sed 's/^/   /'
+  echo "This stops linbpq, sets the current $DATA and bpq32.cfg aside (not deleted), and unpacks the snapshot."
+  if [ "$yes" = 0 ]; then read -r -p "Type yes to continue: " a; [ "$a" = yes ] || die "cancelled"; fi
+  local ts; ts=$(date +%Y%m%d-%H%M%S)
+  systemctl stop "$UNIT"
+  [ -d "$DATA" ] && mv "$DATA" "$DATA.before-restore-$ts"
+  [ -f "$CFG" ] && cp -p "$CFG" "$CFG.before-restore-$ts"
+  tar -C / -xzf "$snap" etc/bpq32.cfg "${DATA#/}" || die "unpack failed; old data is in $DATA.before-restore-$ts"
+  chown root:linbpq "$CFG"; chmod 640 "$CFG"
+  chown :linbpq "$DATA"; chmod 775 "$DATA"
+  systemctl start "$UNIT"
+  log "restored $snap (previous data kept in $DATA.before-restore-$ts)"
+  local v; v=$(grep '^version=' "${snap%.tgz}.txt" 2>/dev/null | cut -d= -f2)
+  echo
+  echo "Done. If the NEW LinBPQ version itself is the problem, go back to the old one with:"
+  echo "   sudo apt install --allow-downgrades linbpq=${v:-<old version>} && sudo apt-mark hold linbpq"
+  echo "(undo the hold later with: sudo apt-mark unhold linbpq)"
+}
+
+apt_pre() {
+  # apt passes the .deb files it is about to install on stdin, one per line
+  local list; list=$(cat)
+  printf '%s\n' "$list" | grep -qE '(^|/)linbpq_[^/]*\.deb$' || exit 0
+  if [ "${BPQ_GUARD_SKIP:-0}" = 1 ]; then log "linbpq upgrade: snapshot SKIPPED (BPQ_GUARD_SKIP=1)"; exit 0; fi
+  echo "bpq-guard: linbpq is about to be upgraded, taking a pre-upgrade snapshot..."
+  ( snapshot apt-upgrade ) || { echo "bpq-guard: snapshot FAILED, stopping the upgrade so nothing is at risk."
+    echo "bpq-guard: fix it, or force with: sudo BPQ_GUARD_SKIP=1 apt upgrade"; exit 1; }
+  touch "$PENDING"
+}
+
+apt_post() {
+  [ -f "$PENDING" ] || exit 0
+  # only check once linbpq is fully configured again
+  dpkg-query -W -f='${db:Status-Abbrev}' linbpq 2>/dev/null | grep -q '^ii' || exit 0
+  rm -f "$PENDING"
+  echo; echo "bpq-guard: checking LinBPQ after the upgrade..."
+  if check --wait; then echo "bpq-guard: all good."; else
+    echo; echo "!!!!! bpq-guard: LinBPQ check FAILED after the upgrade, see above !!!!!"; fi
+  exit 0
+}
+
+case "${1:-}" in
+  snapshot) shift; snapshot "$@" ;;
+  check)    shift; check "$@" ;;
+  list)     list ;;
+  restore)  shift; restore "$@" ;;
+  apt-pre)  apt_pre ;;
+  apt-post) apt_post ;;
+  *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
