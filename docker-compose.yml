@@ -1,13 +1,82 @@
 # LinBPQ status dashboard.
-#   git clone this repository, edit the CHANGE_ME values below, then:  docker compose up -d
+#   git clone this repository, then:
+#     cp settings.env.example settings.env     # your logins, passwords and options go here
+#     docker compose up -d
 #   Open http://<docker-host>:8090 on your LAN or VPN.
+# Values in settings.env override the defaults below, so this file never needs your secrets and a
+# newer compose can replace it as it is. Restart the container after editing settings.env.
+# Optional Winlink mail (Pat) runs only with:  docker compose --profile winlink up -d
 # For a NAS Docker UI that wants a single pasted file (no clone), build one with
 #   python3 tools/make_single_compose.py   ->  docker-compose.single.yml
-# It reads from the node; the Mail and Control tabs act only after a confirm page.
-# Passwords: avoid the characters & ? % + and spaces, because LinBPQ's sign-in pages
-# don't decode them reliably.
+# It reads from the node; the Mail, Terminal and Control tabs act only after a confirm page or
+# when you type. Passwords: avoid the characters & ? % + and spaces, because LinBPQ's sign-in
+# pages don't decode them reliably.
 
 services:
+  # --- optional Winlink mail through your node's Winlink gateway (Pat, Debian's package), with its
+  # own web page on port 8091. Only started with --profile winlink. WL_PASS goes in settings.env.
+  linbpq-pat:
+    image: debian:trixie-slim
+    container_name: linbpq-pat
+    profiles: ["winlink"]
+    restart: unless-stopped
+    ports:
+      - "8091:8080"
+    volumes:
+      - linbpq-pat-data:/root
+      - ./:/config:ro        # this folder, where settings.env lives
+    environment:
+      WL_CALL: "N0CALL"      # the call Pat signs in to Winlink as
+      WL_LOCATOR: "IO91"
+      WL_URL: "telnet://N0CALL:CMSTelnet@192.168.1.50:8772/wl2k"   # the node's Winlink (RELAYAPPL) Telnet entry
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        if ! command -v pat-winlink >/dev/null && ! command -v pat >/dev/null; then
+          C=/root/.pat-debs
+          if ls "$$C"/pat_*.deb >/dev/null 2>&1; then
+            echo "Installing Pat from the saved packages (no download)..."
+            dpkg -i "$$C"/*.deb >/dev/null || { echo "Saved packages failed, downloading again"; mv "$$C" "$$C.bad.$$$$"; }
+          fi
+          if ! command -v pat-winlink >/dev/null && ! command -v pat >/dev/null; then
+            echo "Installing Pat (download, first start only; takes a minute or two)..."
+            mkdir -p "$$C/partial"
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends -o Dir::Cache::archives="$$C" pat ca-certificates
+          fi
+        fi
+        PAT=$$(command -v pat-winlink || command -v pat)
+        S=/config/settings.env
+        get() {
+          v=$$(tr -d '\r' < "$$S" 2>/dev/null | grep -E "^[[:space:]]*(export[[:space:]]+)?$$1[[:space:]]*[=:]" | tail -n 1 | sed -E -e "s/^[^=:]*[=:][[:space:]]*//" -e 's/[[:space:]]+$$//')
+          case "$$v" in
+            \"*) v=$$(printf '%s' "$$v" | sed -E 's/^"([^"]*)".*/\1/') ;;
+            \'*) v=$$(printf '%s' "$$v" | sed -E "s/^'([^']*)'.*/\1/") ;;
+            *) v=$$(printf '%s' "$$v" | sed -E 's/[[:space:]]+#.*$$//') ;;
+          esac
+          if [ -n "$$v" ]; then echo "$$v"; else echo "$$2"; fi
+        }
+        WL_CALL=$$(get WL_CALL "$$WL_CALL")
+        WL_PASS=$$(get WL_PASS "$${WL_PASS:-}")
+        WL_LOCATOR=$$(get WL_LOCATOR "$$WL_LOCATOR")
+        WL_URL=$$(get WL_URL "$$WL_URL")
+        [ -n "$$WL_PASS" ] || echo "WARNING: no WL_PASS in $$S, so Winlink sign-in will fail"
+        WL_PASS_JSON=$$(printf '%s' "$$WL_PASS" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
+        mkdir -p /root/.config/pat
+        cat > /root/.config/pat/config.json <<EOF
+        {
+          "mycall": "$${WL_CALL}",
+          "secure_login_password": "$${WL_PASS_JSON}",
+          "locator": "$${WL_LOCATOR}",
+          "http_addr": ":8080",
+          "connect_aliases": {"node": "$${WL_URL}"},
+          "auto_download_size_limit": -1
+        }
+        EOF
+        echo "Starting $$($$PAT version) as $$WL_CALL (Winlink password: $${#WL_PASS} characters)"
+        exec "$$PAT" http
+
   linbpq-dashboard:
     image: python:3.12-slim
     container_name: linbpq-dashboard
@@ -17,17 +86,13 @@ services:
     volumes:
       - linbpq-dashboard-data:/data
       - ./app.py:/app/app.py:ro
+      - ./:/config:ro        # this folder, where settings.env lives
     environment:
       # --- the node
       BPQ_URL: "http://192.168.1.50:8008"    # LinBPQ's web server (HTTPPORT= in bpq32.cfg)
       NODE_NAME: "N0CALL"                    # your node call
-      # Node SYSOP login (a USER= line in bpq32.cfg marked SYSOP). Used for the BBS/Telnet
-      # logs (last users, forwarding sessions) and the forwarding queue.
-      NODE_USER: "CHANGE_ME"
-      NODE_PASS: "CHANGE_ME"
-      # Your own BBS login, used to list and read personal mail.
-      BBS_USER: "CHANGE_ME"
-      BBS_PASS: "CHANGE_ME"
+      # Logins (NODE_USER/NODE_PASS = a node SYSOP USER= line, BBS_USER/BBS_PASS = your own
+      # BBS login) go in settings.env.
       PERSONAL_CALLS: "SYSOP"                # mail to these calls counts as yours (comma separated)
       HIDE_HELD_NOTICES: "true"              # hide SYSTEM "Message N Held" notices
       IP_PORT: "1"                           # port number of your BPQAXIP (internet) port
@@ -58,32 +123,34 @@ services:
       BULL_AREA: "GBR"                       # area used for a follow-up bulletin (TOPIC@AREA)
       # --- optional: email a short notice of each new personal message (one way only)
       EMAIL_FORWARD: "false"
-      SMTP_HOST: ""
-      SMTP_PORT: "587"
+      SMTP_PORT: "587"                       # SMTP_HOST/USER/PASS/FROM and EMAIL_TO go in settings.env
       SMTP_SECURITY: "starttls"              # starttls (587) | ssl (465) | none
-      SMTP_USER: ""
-      SMTP_PASS: ""
-      SMTP_FROM: ""
-      EMAIL_TO: ""
       SUMMARY_EMAIL_HOUR: ""                 # e.g. "07" = daily summary email at 07:00; blank = off
       # --- Control tab: needs pi/control on the Pi (blank = BPQ_URL host, port 8099).
       # Signs in with NODE_USER/NODE_PASS (falls back to BBS_USER/BBS_PASS).
       PI_CONTROL_URL: ""
       # --- Chat tab: joins the node's chat over its Telnet port while the page is open
       CHAT_TELNET_PORT: "8010"               # TCPPORT= of the Telnet port in bpq32.cfg
-      CHAT_USER: ""                          # a Telnet USER= login to chat as; blank = NODE_USER
-      CHAT_PASS: ""
-      CHAT_NAME: ""                          # name given if the chat server asks (first time only)
+      # CHAT_USER/CHAT_PASS (blank = NODE_USER) and CHAT_NAME go in settings.env
       CHAT_STAY_MIN: "10"
       CHAT_ALWAYS: "false"
       CHAT_HISTORY_MIN: "180"
+      # --- Terminal tab: a plain Telnet session to the node, one tab per login (your BBS login and
+      # the node sysop). TERM_ME_USER/PASS or TERM_SYSOP_USER/PASS in settings.env override them.
+      TERM_IDLE_MIN: "15"                    # close a session this long after its page is closed
+      # --- Winlink tab: needs the linbpq-pat service above (--profile winlink); blank = off
+      WL_PAT_URL: ""                         # set to http://linbpq-pat:8080 when you run Pat
+      WL_WEB_PORT: "8091"                    # Pat's port on the docker host
+      WL_CHECK_MINUTES: "60"                 # automatic send/receive; 0 = only when you press the button
       # --- optional: Home Assistant, for a radio power reading and power-cycle button. Blank = off.
-      HA_URL: ""                             # e.g. http://homeassistant.local:8123
-      HA_TOKEN: ""                           # HA > profile > Security > Long-lived access tokens
-      HA_SWITCH: ""                          # e.g. switch.radio_psu
-      HA_POWER: ""                           # e.g. sensor.radio_psu_power
-      HA_CYCLE_SECONDS: "15"
-      HA_TX_WATTS: "20"                      # power above this counts as transmitting
+      # HA_URL, HA_TOKEN (HA > profile > Security > Long-lived access tokens) and HA_SWITCH
+      # (e.g. switch.radio_psu) go in settings.env.
+      HA_POWER: ""                           # power sensor, e.g. sensor.radio_psu_power
+      HA_AMPS: ""                            # optional current sensor
+      HA_CYCLE_SECONDS: "15"                 # power-cycle: seconds off before switching back on
+      HA_SHUTDOWN_WAIT: "120"                # clean power-cycle: wait this long for the Pi to shut down
+      HA_TX_WATTS: "50"                      # power above this counts as transmitting
+      HA_LOW_WATTS: "12"                     # below this the radio isn't drawing power: RADIO light amber "low"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=5)"]
       interval: 60s
@@ -92,4 +159,5 @@ services:
     command: ["python", "-u", "/app/app.py"]
 
 volumes:
+  linbpq-pat-data:
   linbpq-dashboard-data:

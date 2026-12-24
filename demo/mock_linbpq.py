@@ -5,7 +5,9 @@ It answers the same URLs the dashboard reads from a real node, plus the two smal
   :8008  LinBPQ web server   (/api/*, /api/v1/mail/*, /Node/*, /WebMail/*)
   :8098  pi-stats            (/stats)
   :8099  pi-control          (/status, /run)
-  :8010  node Telnet port    (just enough for the Chat tab)
+  :8010  node Telnet port    (node prompt and commands for the Terminal tab, plus chat)
+  :8123  Home Assistant      (radio power, current and mains switch)
+  :8180  Pat                 (Winlink mailbox, for the Winlink card)
 
 All callsigns are made up. Q prefixes are never issued to radio amateurs.
 Standard library only:  python3 demo/mock_linbpq.py
@@ -186,8 +188,21 @@ class Control(Node):
         self.j({"id": 4})
 
 
+NODE_REPLIES = {
+    "NODES": "DEMO:Q0DEMO} Nodes\r\nQ1BBS:Q1BBS-1  Q2BBS:Q2BBS-7  RFNODE:Q7RF-2\r\n",
+    "PORTS": ("DEMO:Q0DEMO} Ports\r\n  1 AXIP\r\n  5 VHF 144.950 1200\r\n  9 Telnet\r\n"),
+    "MH 5": ("DEMO:Q0DEMO} Heard List for Port 5\r\nQ7RF-2     00:00:41:12\r\n"
+             "Q4AAA-1    00:01:35:02\r\nQ9WX-3     00:03:30:44\r\n"),
+    "USERS": ("DEMO:Q0DEMO} BPQ32 Version 6.0.25.41\r\nTelnet(SYSOP)  <--> Node(Q0DEMO)\r\n"
+              "Port 5 (Q4AAA-1) <--> BBS(Q0DEMO)\r\n"),
+    "?": "DEMO:Q0DEMO} BBS CHAT CONNECT BYE INFO NODES PORTS ROUTES USERS MHEARD\r\n",
+    "BBS": ("DEMO:Q0DEMO} Connected to BBS\r\n[BPQ-6.0.25.41-B2FWIHJM$]\r\nHello, 3 messages for you. "
+            "Latest Message is 1206, Last listed is 1203\r\nde Q0DEMO>\r\n"),
+}
+
+
 class Telnet(socketserver.BaseRequestHandler):
-    """Just enough of a node Telnet port for the Chat tab."""
+    """A node Telnet port: login, a node prompt and a few commands, and CHAT for the Chat tab."""
     def handle(self):
         s = self.request
         say = lambda t: s.sendall(t.encode())
@@ -201,21 +216,71 @@ class Telnet(socketserver.BaseRequestHandler):
             return buf.decode().strip()
         try:
             say("user:"); line(); say("password:"); line()
-            say("Welcome to the %s demo node\r\n%s:%s} " % (ALIAS, ALIAS, NODE))
-            line()
-            say("[BPQChatServer-6.0.25.41]\r\nHello. Type /h for help\r\n")
-            chat = [("Q5ABC", "evening all, anyone on the net tonight?"), ("Q7RF", "yes, I'll be there on the repeater"),
-                    ("Q3RFZ", "link to the new BBS is working now, thanks for the help"), ("Q5ABC", "great news 73")]
+            say("Welcome to the %s demo node\r\nType ? for a list of commands\r\n" % ALIAS)
             while True:
                 cmd = line()
-                if cmd.startswith("/History"):
-                    for i, (c, t) in enumerate(chat):
-                        say("%s %s:%s\r\n" % ((datetime.now() - timedelta(minutes=40 - i * 9)).strftime("%H:%M"), c, t))
-                elif cmd.upper().startswith("/QUIT"):
-                    say("*** Disconnected\r\n")
+                if cmd.upper() == "CHAT":
+                    return self.chat(say, line)
+                if cmd.upper() in ("BYE", "B"):
                     return
+                say(NODE_REPLIES.get(cmd.upper(), "DEMO:Q0DEMO} " if not cmd else "DEMO:Q0DEMO} Invalid command\r\n"))
         except Exception:
             return
+
+    def chat(self, say, line):
+        say("[BPQChatServer-6.0.25.41]\r\nHello. Type /h for help\r\n")
+        chat = [("Q5ABC", "evening all, anyone on the net tonight?"), ("Q7RF", "yes, I'll be there on the repeater"),
+                ("Q3RFZ", "link to the new BBS is working now, thanks for the help"), ("Q5ABC", "great news 73")]
+        while True:
+            cmd = line()
+            if cmd.startswith("/History"):
+                for i, (c, t) in enumerate(chat):
+                    say("%s %s:%s\r\n" % ((datetime.now() - timedelta(minutes=40 - i * 9)).strftime("%H:%M"), c, t))
+            elif cmd.upper().startswith("/QUIT"):
+                say("*** Disconnected\r\n")
+                return
+
+
+class HomeAssistant(Node):
+    """Just the REST calls the dashboard makes: entity states and the power history."""
+    def do_GET(self):
+        p = self.path
+        if p.startswith("/api/states/"):
+            ent = p.split("/api/states/", 1)[1]
+            if ent.startswith("switch."):
+                return self.j({"entity_id": ent, "state": "on"})
+            if ent.endswith("_current"):
+                return self.j({"entity_id": ent, "state": "1.6", "attributes": {"unit_of_measurement": "A"}})
+            return self.j({"entity_id": ent, "state": "19.4", "attributes": {"unit_of_measurement": "W"}})
+        if p.startswith("/api/history/period/"):
+            now = NOW()
+            pts = []
+            for k in range(288):                 # every 5 min: ~19 W receive, short transmit peaks
+                t = now - 86400 + k * 300
+                w = 19.0 + (k % 7) * 0.2
+                if k % 23 == 0:
+                    w = 62.0 + (k % 5)
+                pts.append({"state": "%.1f" % w,
+                            "last_changed": datetime.fromtimestamp(t, timezone.utc).isoformat()})
+            return self.j([pts])
+        self.send("not found", "text/plain", 404)
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        self.rfile.read(n)
+        self.j([])
+
+
+class Pat(Node):
+    """Pat's mailbox API, enough for the Winlink card."""
+    def do_GET(self):
+        if self.path.startswith("/api/mailbox/in"):
+            return self.j([{"MID": "DEMO%04d" % i, "Subject": "Test message %d" % i, "Unread": i == 1,
+                            "From": {"Addr": "Q5ABC"}, "Date": datetime.now(timezone.utc).isoformat()}
+                           for i in range(1, 4)])
+        if self.path.startswith("/api/connect"):
+            return self.j({"NumSent": 0, "NumReceived": 0})
+        self.send("not found", "text/plain", 404)
 
 
 def serve(port, handler):
@@ -223,9 +288,9 @@ def serve(port, handler):
 
 
 if __name__ == "__main__":
-    for port, h in ((8098, Stats), (8099, Control)):
+    for port, h in ((8098, Stats), (8099, Control), (8123, HomeAssistant), (8180, Pat)):
         threading.Thread(target=serve, args=(port, h), daemon=True).start()
     socketserver.ThreadingTCPServer.allow_reuse_address = True
     threading.Thread(target=socketserver.ThreadingTCPServer(("0.0.0.0", 8010), Telnet).serve_forever, daemon=True).start()
-    print("mock LinBPQ on :8008 (web), :8010 (telnet), :8098 (pi-stats), :8099 (pi-control)")
+    print("mock LinBPQ on :8008 (web), :8010 (telnet), :8098 (pi-stats), :8099 (pi-control), :8123 (HA), :8180 (Pat)")
     serve(8008, Node)

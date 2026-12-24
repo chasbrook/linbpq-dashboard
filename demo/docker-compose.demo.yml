@@ -24,4 +24,12 @@ services:
       PERSONAL_CALLS: "Q4AAA,SYSOP"
       POLL_SECONDS: "60"
       DISPLAY_TZ: "UTC"
+      HA_URL: "http://mock:8123"             # the mock also plays Home Assistant and Pat
+      HA_TOKEN: "demo"
+      HA_SWITCH: "switch.radio_psu"
+      HA_POWER: "sensor.radio_psu_power"
+      HA_AMPS: "sensor.radio_psu_current"
+      HA_TX_WATTS: "50"
+      WL_PAT_URL: "http://mock:8180"
+      WL_CHECK_MINUTES: "0"
     entrypoint: ["sh", "-c", "mkdir -p /data && python /app/seed_history.py /data/dashboard.db && exec python -u /app/app.py"]

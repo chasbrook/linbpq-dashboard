@@ -13,7 +13,7 @@ request reaches a shell.
 import base64, ipaddress, json, os, re, socket, subprocess, threading, time
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.0"
+VERSION = "1.2"
 PORT = int(os.environ.get("PORT", "8099"))
 ALLOW = [ipaddress.ip_network(n) for n in os.environ.get(
     "ALLOW", "10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 127.0.0.0/8 ::1/128").split()]
@@ -190,6 +190,31 @@ def act_reboot(job):
     return rc == 0, "rebooting in 10 seconds" if rc == 0 else "reboot not scheduled (%d)" % rc
 
 
+def act_shutdown(job):
+    """Clean power-off, used before the dashboard switches the mains off through Home Assistant."""
+    rc = run_cmd(job, ["systemd-run", "--on-active=5", "--unit=pi-control-poweroff-%d" % int(time.time()),
+                       "/bin/systemctl", "poweroff"], 30)
+    return rc == 0, "shutting down in 5 seconds" if rc == 0 else "shutdown not scheduled (%d)" % rc
+
+
+def sdclone_info():
+    """Is the clone set up, is the reader plugged in, and how did the last clone go."""
+    if not os.access(SDCLONE_CMD, os.X_OK):
+        return {"installed": False, "setup": False, "present": False, "last": ""}
+    conf = read("/etc/bpq-sdclone.conf")
+    m = re.search(r"^TARGET_ID=(\S+)", conf, re.M)
+    target = m.group(1).strip("'\"") if m else ""
+    present = bool(target) and os.path.exists(target)
+    if present:
+        try:
+            dev = os.path.basename(os.path.realpath(target))
+            present = int(read("/sys/block/%s/size" % dev).strip() or 0) > 0
+        except ValueError:
+            present = False
+    return {"installed": True, "setup": bool(target), "present": present,
+            "last": read("/var/lib/bpq-sdclone/status").strip()[:200]}
+
+
 def act_sdclone(job):
     if not os.access(SDCLONE_CMD, os.X_OK):
         job["output"] += "%s is not installed yet\n" % SDCLONE_CMD
@@ -318,7 +343,8 @@ def act_fwd(calls, op):
 # ---------------------------------------------------------------- web
 
 ACTIONS = {"restart": act_restart, "backup": act_backup, "update-check": act_update_check,
-           "update-install": act_update_install, "reboot": act_reboot, "sdclone": act_sdclone}
+           "update-install": act_update_install, "reboot": act_reboot, "sdclone": act_sdclone,
+           "shutdown": act_shutdown}
 
 
 def status():
@@ -329,8 +355,9 @@ def status():
     st = subprocess.run(["systemctl", "is-active", UNIT], capture_output=True, text=True).stdout.strip()
     return {"version": VERSION, "host": socket.gethostname(), "time": time.time(), "bpq": st,
             "job": cur, "jobs": jobs[::-1],
+            "sdclone": sdclone_info(),
             "available": {"sdclone": os.access(SDCLONE_CMD, os.X_OK), "backup": os.access(BACKUP_CMD, os.X_OK),
-                          "update": os.access(UPDATE_CMD, os.X_OK), "fwd": bool(who and port)},
+                          "update": os.access(UPDATE_CMD, os.X_OK), "fwd": bool(who and port), "shutdown": True},
             "telnet_as": (who or {}).get("call"), "telnet_bbs_sysop": flagged}
 
 

@@ -1,9 +1,10 @@
 # LinBPQ status dashboard
 
-A one-screen status board for a [LinBPQ](https://www.cantab.net/users/john.wiseman/Documents/) (G8BPQ) packet node and BBS, running as a single Docker container. It reads the node's own web pages, JSON API and logs, and shows at a glance whether the node, the BBS and mail forwarding are healthy. It also has a small mail client, a chat window, a control tab and a 1280x400 kiosk view for a touchscreen beside the radio.
+A one-screen status board for a [LinBPQ](https://www.cantab.net/users/john.wiseman/Documents/) (G8BPQ) packet node and BBS, running as a single Docker container. It reads the node's own web pages, JSON API and logs, and shows at a glance whether the node, the BBS and mail forwarding are healthy. It also has a small mail client, a chat window, a Telnet terminal, Winlink mail, a control tab (with optional Home Assistant power control) and a 1280x400 kiosk view for a touchscreen beside the radio.
 
 - **One file of Python, standard library only.** It runs on the stock `python:3.12-slim` image, with no build and no pip install.
-- **Read-only by default.** It only changes anything on the node from the Mail and Control tabs, and only after a confirmation page.
+- **Read-only by default.** It only changes anything on the node from the Mail and Control tabs (after a confirmation page) or from the Terminal tab (when you type).
+- **Your secrets stay in one file.** Logins, tokens and options go in `settings.env`, so the compose file holds none and can be replaced by a newer one as it is.
 - **LAN only.** There is no login page, so keep it behind your firewall or VPN.
 
 ![Status board](docs/screenshots/status.png)
@@ -20,8 +21,9 @@ A one-screen status board for a [LinBPQ](https://www.cantab.net/users/john.wisem
 | **Neighbours** | Routes from the node table, heard recently or gone quiet | `/Node/Routes.html`, `/api/mheard/<port>`, `/api/links` |
 | **Heard on IP / RF** | The last stations heard on your AXIP and radio ports | `/api/mheard/<port>`, kept in SQLite |
 | **Latest users** | Who connected to the BBS and when, plus who is on now | BBS log, `/api/users` |
-| **Your mail** | The newest personal messages, with unread ones lit | mail API |
+| **Your mail** | The newest personal messages, with unread ones lit, plus Winlink unread | mail API, Pat |
 | **Pi** | Temperature, under-voltage, SD use, USB backup age, clock sync, pending updates | `pi/stats` service on the Pi |
+| **Radio** (optional) | Mains on/off, receive or transmit by power draw, and a 24 h power chart | Home Assistant REST API |
 | **24 h bar** | Half-hour slots: green good, amber forwarding problem, red node or BBS down | the dashboard's own poll history |
 
 The overall verdict at the top right (ALL GOOD, FORWARDING STALLED, NODE DOWN and so on) also sets the browser tab's icon colour, so you can see it from another tab.
@@ -40,13 +42,18 @@ A queue of one or two messages between scheduled calls is normal, and an idle AX
 | Kiosk (`/kiosk`, 1280x400) | Mail (`/mail`) |
 |---|---|
 | ![Kiosk](docs/screenshots/kiosk.png) | ![Mail](docs/screenshots/mail.png) |
-| **Chat (`/chat`)** | **Control (`/control`)** |
-| ![Chat](docs/screenshots/chat.png) | ![Control](docs/screenshots/control.png) |
+| **Terminal (`/term`)** | **Control (`/control`)** |
+| ![Terminal](docs/screenshots/terminal.png) | ![Control](docs/screenshots/control.png) |
+| **Chat (`/chat`)** | |
+| ![Chat](docs/screenshots/chat.png) | |
 
 - **`/kiosk`** is made for a GeeekPi DP-0059 1280x400 bar display, but works on any wide screen. It updates in place every 30 s without reloading, shows a red banner if the dashboard stops answering, and can dim itself from sunset to sunrise (`/kiosk?sun=LAT,LON&dim=25&touch=5&shift=3`). It shifts the picture a few pixels every few minutes to avoid image retention.
 - **`/mail`** is a small BBS mail client with Personal, Sent, Bulletins and All folders, search, read, reply, forward, follow-up bulletin and kill. It can also kill in bulk, as a background job with progress. Reading uses LinBPQ's WebMail, and sending uses LinBPQ's own SMTP server.
 - **`/chat`** joins the node's BPQ chat server over Telnet while the page is open, with history, who's on, and a send box. It leaves a few minutes after you close the page.
-- **`/control`** has buttons to restart LinBPQ, check for and install updates safely, forward now, pause or resume a partner, back up to USB, reboot the Pi and switch the kiosk screen mode. Every action has a confirmation page and goes in an action log. It needs the `pi/control` service. If you set up Home Assistant, it can also power-cycle the radio and show a 24 h power chart.
+- **`/term`** is a plain Telnet session to the node, with auto-login and one tab per login (your own call and the node sysop), quick buttons for common commands, and command history. It closes itself 15 minutes after you leave the page. It's a dependable stand-in for LinBPQ's own Web Terminal, which crashes some builds (see the notes).
+- **`/control`** has buttons to restart LinBPQ, check for and install updates safely, forward now, pause or resume a partner, back up to USB, clone the SD card to a USB card reader, reboot the Pi and switch the kiosk screen mode. Every action has a confirmation page and goes in an action log. It needs the `pi/control` service.
+- **Home Assistant power** (optional): if the node's mains goes through a smart switch in Home Assistant, the Control tab shows the switch state and a 24 h power chart, and can do a **clean power-cycle** (shut the Pi down through `pi/control`, wait for it to go quiet, then switch off and on), a **hard reset** (cut the power at once), or turn the whole station off and on. The kiosk gets a RADIO light: RX, TX, low or mains off.
+- **Winlink mail** (optional): a [Pat](https://getpat.io) container signs in to Winlink through your own node's Winlink gateway on the LAN, never by radio. The dashboard shows the unread count, runs send/receive on a timer or on demand, and links to Pat's own web page.
 - **`/details`** has the full tables, and **`/debug`** shows the raw replies from the node with passwords hidden, plus test buttons for the webhook and email.
 
 ## Alerts
@@ -78,15 +85,17 @@ You need a node SYSOP login (a `USER=` line ending in `SYSOP`) for the logs and 
 ### 2. The dashboard
 
 ```sh
-git clone https://github.com/<you>/linbpq-dashboard.git
+git clone https://github.com/chasbrook/linbpq-dashboard.git
 cd linbpq-dashboard
-nano docker-compose.yml        # set BPQ_URL, NODE_NAME, the logins and your port numbers
-docker compose up -d
+cp settings.env.example settings.env
+nano settings.env              # your logins, and any of the optional extras
+nano docker-compose.yml        # BPQ_URL, NODE_NAME and your port numbers
+docker compose up -d           # add --profile winlink to start Pat as well
 ```
 
-Then open `http://<docker-host>:8090`. History (last heard, last session, the 24 h bar) is kept in the `linbpq-dashboard-data` volume, so it survives restarts.
+Then open `http://<docker-host>:8090`. `settings.env` is read at start-up, so restart the container after editing it (`/debug` shows which values arrived, never the secrets themselves). History (last heard, last session, the 24 h bar) is kept in the `linbpq-dashboard-data` volume, so it survives restarts.
 
-**NAS Docker UIs** (UGREEN, Synology Container Manager, Portainer and others) often want one pasted compose file with no extra files. Run `python3 tools/make_single_compose.py` to get `docker-compose.single.yml`, which has the app packed inside it, and paste that in.
+**NAS Docker UIs** (UGREEN, Synology Container Manager, Portainer and others) often want one pasted compose file with no extra files. Run `python3 tools/make_single_compose.py` to get `docker-compose.single.yml`, which has the app packed inside it, and paste that in. Put `settings.env` in the project's folder on the NAS, next to the compose.
 
 > Avoid `& ? % +` and spaces in the passwords. LinBPQ's sign-in pages don't decode them.
 
@@ -97,10 +106,11 @@ Then open `http://<docker-host>:8090`. History (last heard, last session, the 24
 | [`pi/stats`](pi/stats) | The Pi health tile (read-only, LAN-only, port 8098) | `sudo bash pi/stats/install.sh` |
 | [`pi/control`](pi/control) | The Control tab's buttons (port 8099, checks your node SYSOP login) | `sudo bash pi/control/install.sh` |
 | [`pi/backup`](pi/backup) | Nightly 7-day rolling backup to a USB stick | `sudo bash pi/backup/install.sh` |
+| [`pi/sd-clone`](pi/sd-clone) | Clone the running SD card to a spare in a USB card reader (file by file, so the spare can be smaller), for the Control tab's button | `sudo bash pi/sd-clone/install.sh`, then `sudo bpq-sdclone --init /dev/sdX` once |
 | [`pi/update-guard`](pi/update-guard) | Snapshot before any `linbpq` package upgrade, a check afterwards, `bpq-guard restore`, and a safe `bpq-update` | `sudo sh pi/update-guard/install.sh` |
 | [`pi/kiosk`](pi/kiosk) | Chromium kiosk on an HDMI touchscreen, on Pi OS Bookworm or Trixie, desktop or Lite | `bash pi/kiosk/setup-kiosk.sh` (as your normal user) |
 
-These assume the Hibbian/OARC package layout (`/etc/bpq32.cfg`, data in `/opt/oarc/bpq`, systemd unit `linbpq`). Each service reads its paths from environment variables if yours differ. If the Pi runs a firewall, allow TCP 8098 and 8099 from the dashboard host only.
+These assume the Hibbian/OARC package layout (`/etc/bpq32.cfg`, data in `/opt/oarc/bpq`, systemd unit `linbpq`). Each service reads its paths from environment variables if yours differ. `pi/control` also needs to be up to date for the clean power-cycle and SD clone. If the Pi runs a firewall, allow TCP 8098 and 8099 from the dashboard host only.
 
 ## Try it without a node
 
@@ -108,7 +118,7 @@ These assume the Hibbian/OARC package layout (`/etc/bpq32.cfg`, data in `/opt/oa
 docker compose -f demo/docker-compose.demo.yml up
 ```
 
-Then open `http://localhost:8090`. [`demo/mock_linbpq.py`](demo/mock_linbpq.py) pretends to be a LinBPQ node, pi-stats, pi-control and a Telnet chat port, all with made-up data. It's also handy for working on the code.
+Then open `http://localhost:8090`. [`demo/mock_linbpq.py`](demo/mock_linbpq.py) pretends to be a LinBPQ node (web and Telnet), pi-stats, pi-control, Home Assistant and Pat, all with made-up data. It's also handy for working on the code.
 
 ## Code examples
 
@@ -158,18 +168,20 @@ BBS_LINE = re.compile(r"^(\d\d)(\d\d)(\d\d) (\d\d):(\d\d):(\d\d) (.)(.{0,10})(.*
 # 261219 18:02:14 >Q1BBS     FF
 ```
 
-There's more in [docs/linbpq-notes.md](docs/linbpq-notes.md), including the endpoints, the sign-in quirks and two WebMail calls that crash LinBPQ.
+There's more in [docs/linbpq-notes.md](docs/linbpq-notes.md), including the endpoints, the sign-in quirks, and the calls that crash LinBPQ (two in WebMail, plus the Web Terminal).
 
 ## Project layout
 
 ```
 app.py                       the whole dashboard (web server, poller, pages, SQLite history)
-docker-compose.yml           run it with git clone + docker compose
+docker-compose.yml           run it with git clone + docker compose (optional Pat service for Winlink)
+settings.env.example         template for your logins and options (copy to settings.env)
 tools/make_single_compose.py build a single paste-in compose for NAS Docker UIs
-demo/                        a pretend LinBPQ node, a demo compose and history seeding
+demo/                        a pretend LinBPQ node (plus Home Assistant and Pat), a demo compose and history seeding
 pi/stats, pi/control         small services on the Pi for the health tile and Control tab
 pi/kiosk                     touchscreen kiosk setup
 pi/backup, pi/update-guard   USB backup and safe LinBPQ package upgrades
+pi/sd-clone                  clone the SD card to a USB card reader
 docs/                        notes on LinBPQ's web API, and the screenshots
 ```
 

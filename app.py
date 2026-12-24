@@ -9,6 +9,116 @@ from email.message import EmailMessage
 from zoneinfo import ZoneInfo
 
 
+SETTINGS_FILE = os.environ.get("SETTINGS_FILE", "/config/settings.env")
+SETTINGS_LOADED = []
+SETTINGS_NOTES = []      # lines that were fixed up or skipped, shown on /debug
+SETTINGS_LINES = {}      # key -> line number it was read from
+SETTINGS_MTIME = [0.0]   # file time when read, to spot edits made after the start
+
+
+def _settings_value(v):
+    """Tidy one value: strip spaces, matching quotes and a trailing ' # comment'."""
+    v = v.strip()
+    if v[:1] in ("'", '"'):
+        q = v[0]
+        end = v.find(q, 1)
+        if end > 0:
+            return v[1:end]
+        return v[1:]
+    v = re.split(r"\s+#", v, maxsplit=1)[0].strip()
+    return v
+
+
+def load_settings(path):
+    """Your own values live in settings.env next to the compose on the NAS, so a new compose can be
+    pasted unchanged. KEY=value per line (KEY: value as copied from the compose works too), # for
+    comments. These override the compose's defaults. Forgiving: Windows line ends, quotes, spaces,
+    'export ', trailing comments and a long token wrapped onto the next line are all handled."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+        SETTINGS_MTIME[0] = os.path.getmtime(path)
+    except OSError:
+        return
+    text = raw.decode("utf-8-sig", "replace").replace("\r\n", "\n").replace("\r", "\n")
+    text = text.replace("\u00a0", " ").replace("\u200b", "")
+    last = None
+    for n, line in enumerate(text.split("\n"), 1):
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        m = re.match(r"^(?:export\s+)?-?\s*([A-Za-z][A-Za-z0-9_]*)\s*[=:]\s?(.*)\Z", s)
+        if m and (m.group(1).upper() == m.group(1)):
+            k, v = m.group(1), _settings_value(m.group(2))
+            if k in SETTINGS_LINES:
+                SETTINGS_NOTES.append("%s is in the file more than once (lines %d and %d): the LAST one is used"
+                                      % (k, SETTINGS_LINES[k], n))
+            SETTINGS_LINES[k] = n
+            os.environ[k] = v
+            if k not in SETTINGS_LOADED:
+                SETTINGS_LOADED.append(k)
+            last = k
+            continue
+        if last and " " not in s and "=" not in s:
+            # a long value (usually HA_TOKEN) that wrapped onto the next line
+            os.environ[last] = os.environ.get(last, "") + _settings_value(s)
+            SETTINGS_NOTES.append("line %d joined onto %s (it looked like a wrapped value)" % (n, last))
+            continue
+        SETTINGS_NOTES.append("line %d ignored: not KEY=value" % n)
+    for k in ("HA_TOKEN", "WL_PASS", "NODE_PASS", "BBS_PASS"):
+        v = os.environ.get(k, "")
+        if k == "HA_TOKEN":
+            v2 = re.sub(r"\s+", "", v)
+            if v2.lower().startswith("bearer"):
+                v2 = v2[6:]
+            if v2 != v:
+                os.environ[k] = v2
+                SETTINGS_NOTES.append("HA_TOKEN: removed spaces/'Bearer' from it")
+    u = os.environ.get("HA_URL", "").strip()
+    mu = re.match(r"^(https?://[^/\s]+)(/.*)?\Z", u)
+    if mu and mu.group(2) and mu.group(2) != "/":
+        os.environ["HA_URL"] = mu.group(1)
+        SETTINGS_NOTES.append("HA_URL: dropped the page path %s (only the address is needed)" % mu.group(2))
+
+
+def settings_changed():
+    try:
+        return bool(SETTINGS_MTIME[0]) and os.path.getmtime(SETTINGS_FILE) > SETTINGS_MTIME[0] + 1
+    except OSError:
+        return False
+
+
+def settings_report():
+    """What /debug shows: which values arrived, with lengths (never the secrets themselves)."""
+    out = []
+    if not SETTINGS_LOADED:
+        return "%s not found or empty: using only the values in the compose" % SETTINGS_FILE
+    out.append("%s: %d values loaded" % (SETTINGS_FILE, len(SETTINGS_LOADED)))
+    if settings_changed():
+        out.append("  ! settings.env has been edited since the dashboard started: restart the project to use the new values")
+    secret = re.compile(r"PASS|TOKEN|SECRET|KEY")
+    for k in SETTINGS_LOADED:
+        v = os.environ.get(k, "")
+        if secret.search(k):
+            out.append("  %-20s %s" % (k, ("set, %d characters" % len(v)) if v else "EMPTY"))
+        else:
+            out.append("  %-20s %s" % (k, v if v else "(blank)"))
+        out[-1] += "   (line %d)" % SETTINGS_LINES.get(k, 0)
+    tok = os.environ.get("HA_TOKEN", "")
+    if tok and (len(tok) < 100 or tok.count(".") != 2):
+        out.append("  ! HA_TOKEN doesn't look like a Home Assistant long-lived token (about 180 characters, two dots)")
+    hu = os.environ.get("HA_URL", "").rstrip("/")
+    bu = os.environ.get("BPQ_URL", "http://192.168.1.50:8008").rstrip("/")
+    if hu and (hu == bu or hu.endswith(":8008")):
+        out.append("  ! HA_URL points at the LinBPQ node, not Home Assistant (that is usually http://<HA address>:8123)")
+    for x in SETTINGS_NOTES:
+        out.append("  note: " + x)
+    return "\n".join(out)
+
+
+load_settings(SETTINGS_FILE)
+
+
 def env(name, default=""):
     return os.environ.get(name, default).strip()
 
@@ -674,7 +784,14 @@ def poll_logs():
                         sess[bc]["sid"] = True
                     if re.match(r"F[ABFQS>]", body):
                         sess[bc]["proto"] = True
+                    # plain-text (MBL) forwarding, e.g. a BPQ partner without B/F in its SID:
+                    # SB/SP lines answered by OK or NO, ">" prompts and "*** DONE" at the end
+                    if sess[bc]["sid"] and (re.match(r"(OK|NO)\b", body) or body in (">", "*** DONE")
+                                            or re.match(r"S[BPT]\s", body)):
+                        sess[bc]["proto"] = True
                 if flag in "<>" and re.match(r"FS\s.*\+", body):
+                    fwd.setdefault(bc, {})["last_xfer"] = ts
+                if flag in "<>" and body == "OK" and bc in sess:
                     fwd.setdefault(bc, {})["last_xfer"] = ts
                 if flag == "|" and body.endswith("Disconnected"):
                     close(bc)
@@ -901,12 +1018,6 @@ def poller():
             poll_node()
             poll_mail()
             poll_pi()
-            poll_ha()
-            try:
-                ctrl_sync()
-                maybe_summary_email()
-            except Exception as ex:
-                log("control sync", ex)
             with LOCK:
                 STATE["last_poll"] = time.time()
             if time.time() >= next_logs and STATE["errors"].get("node") is None:
@@ -922,6 +1033,11 @@ def poller():
                     STATE["last_log_poll"] = time.time()
         except Exception:
             log("poll error", traceback.format_exc())
+        for fn in (poll_ha, poll_winlink, ctrl_sync, maybe_summary_email):   # independent of the node polls
+            try:
+                fn()
+            except Exception as ex:
+                log(fn.__name__, "error:", ex)
         with LOCK:
             STATE["last_poll"] = time.time()
         try:
@@ -1198,7 +1314,8 @@ def status_model():
     lamps = []
     node_cls = {"up": "ok", "down": "bad"}.get(st("node"), "idle")
     up = S.get("node_started")
-    lamps.append(("NODE", node_cls, ("up %s" % short_ago(up)) if (up and node_cls == "ok") else st("node")))
+    lamps.append(("NODE", node_cls, ("up %s" % short_ago(up)) if (up and node_cls == "ok")
+                  else "down: mains off" if (ha_on() and HA_SWITCH and _HA["switch"] == "off") else st("node")))
     bbs_cls = {"up": "ok", "down": "bad"}.get(st("bbs"), "idle")
     lamps.append(("BBS", bbs_cls, "%d msgs" % len(S["msgs"]) if bbs_cls == "ok" else st("bbs")))
 
@@ -1233,20 +1350,24 @@ def status_model():
     if ha_on() and _HA["switch"] == "off":
         vhf_cls = "warn"
         vhf_last = None
-    lamps.append(("VHF", vhf_cls, "radio mains off" if (ha_on() and _HA["switch"] == "off") else ("heard %s ago" % short_ago(vhf_last)) if vhf_cls == "ok"
+    lamps.append(("VHF", vhf_cls, "mains off" if (ha_on() and _HA["switch"] == "off") else ("heard %s ago" % short_ago(vhf_last)) if vhf_cls == "ok"
                   else "quiet %s" % short_ago(vhf_last) + (" &middot; %s" % e(vport.get("State", "")).lower()
                                                           if vport.get("State") else "")))
 
     mine_new = [m for m in S["msgs"] if personal(m) and m.get("status") == "N"]
-    lamps.append(("MAIL", "info" if mine_new else "ok",
-                  "%d new for you" % len(mine_new) if mine_new else "nothing new"))
+    wls = wl_summary()
+    lamps.append(("MAIL", "info" if mine_new or WL["unread"] else ("warn" if wls and "failed" in wls else "ok"),
+                  ("%d new for you" % len(mine_new) if mine_new else "nothing new") + (" &middot; " + wls if wls else "")))
     pi_cls, pi_txt, pi_rows = pi_view(S)
     lamps.append(("PI", pi_cls, pi_txt))
     lamps.append(("ALERTS", "ok" if N8N_WEBHOOK_URL else "idle", "n8n on" if N8N_WEBHOOK_URL else "n8n off"))
 
     # --- overall verdict (VHF and mail are informational only)
     stale = S["last_poll"] and now - S["last_poll"] > 3 * POLL_SECONDS
-    if node_cls == "bad":
+    mains_off = ha_on() and HA_SWITCH and _HA["switch"] == "off"
+    if mains_off:
+        verdict, vcls = "MAINS OFF", "bad"        # the mains switch feeds the Pi and the radio
+    elif node_cls == "bad":
         verdict, vcls = "NODE DOWN", "bad"
     elif bbs_cls == "bad":
         verdict, vcls = "BBS DOWN", "bad"
@@ -1347,6 +1468,9 @@ def status_model():
                 e(short_ago(int(m.get("rcvd", 0) or 0)))) for m in latest]
 
     errs = "".join('<div class="err">%s: %s</div>' % (e(k), e(v)) for k, v in S["errors"].items())
+    if not SETTINGS_LOADED and not (NODE_PASS or BBS_PASS):
+        errs = ('<div class="err">settings: %s not found and no logins in the compose, so your passwords and options '
+                'are missing. Put settings.env next to docker-compose.yml and restart.</div>' % e(SETTINGS_FILE)) + errs
     lamp_html = "".join('<div class="lamp">%s<div><b>%s</b><span class="v">%s</span></div></div>' % (led(c_), n, v)
                         for n, c_, v in lamps)
     fav = ("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='7' fill='"
@@ -1365,7 +1489,8 @@ def radio_card():
     svg, tx = power_svg(40)
     return ('<div class="card"><h3>Radio power &middot; 24 h</h3>%s<div class="dim" style="margin-top:4px">%s &middot; '
             '%d of 96 slots above %d W (transmitting) &middot; <a href="/control" style="color:#9fb0c4">control</a></div></div>'
-            % (svg, ("%.0f W now" % _HA["power"]) if _HA["power"] is not None else "no reading", tx, HA_TX_WATTS))
+            % (svg, (("%.0f W now" % _HA["power"]) if _HA["power"] is not None else "no reading")
+               + ((" &middot; " + e(amps_txt())) if amps_txt() else ""), tx, HA_TX_WATTS))
 
 
 def render_status():
@@ -1379,7 +1504,7 @@ def render_status():
 <style>{SCSS}</style></head><body><div class="wrap">
 <div class="top"><span class="call">{e(info.get('NodeCall', NODE_NAME))}</span><span class="alias">{e(info.get('Alias', ''))} &middot; {e(info.get('Locator', ''))} &middot; v{e(info.get('Version', '?'))}</span>
 <div class="verdict">{led(vcls, True)}<div>{e(verdict)}<small>{checked}</small></div></div></div>
-<nav class="nav"><a href="/mail">Mail</a><a href="/chat">Chat</a><a href="/control">Control</a><a href="/details">Details &amp; messages</a><a href="{e(BPQ_URL)}/WebMail" target="_blank">WebMail</a>
+<nav class="nav"><a href="/mail">Mail</a><a href="/winlink" target="_blank">Winlink</a><a href="/chat">Chat</a><a href="/term">Terminal</a><a href="/control">Control</a><a href="/details">Details &amp; messages</a><a href="{e(BPQ_URL)}/WebMail" target="_blank">WebMail</a>
 <a href="{e(BPQ_URL)}/Node/NodeIndex.html" target="_blank">Node web</a><a href="/debug">Debug</a></nav>
 {errs}
 <div class="lamps">{lamp_html}</div>
@@ -1499,18 +1624,33 @@ def kiosk_inner(m):
           e(x) if i == 0 else x for i, x in enumerate(short(k_, v_)))) for l_, k_, v_ in m["pi_rows"] if k_ != "Mem/load"]
     lamps = "".join('<div class="lamp">%s<div><b>%s</b><span class="v">%s</span></div></div>' % (led(c_), n, v)
                     for n, c_, v in m["lamps"] if n not in ("ALERTS", "MAIL", "RADIO"))
+    ncol = 6
+    if ha_on() and HA_POWER:
+        pw, sw = _HA["power"], _HA["switch"]
+        if sw == "off":
+            cls, txt = "warn", "mains off"
+        elif _HA["err"] or pw is None:
+            cls, txt = "idle", "no reading"
+        elif pw >= HA_TX_WATTS:
+            cls, txt = "info", "TX &middot; %.0f W" % pw
+        elif pw < HA_LOW_WATTS:
+            cls, txt = "warn", "low &middot; radio off? &middot; %.0f W" % pw
+        else:
+            cls, txt = "ok", "RX ok &middot; %.0f W" % pw
+        lamps += '<div class="lamp">%s<div><b>RADIO</b><span class="v">%s</span></div></div>' % (led(cls), txt)
+        ncol = 7
     vcls = m["vcls"]
     nowdt = datetime.fromtimestamp(now, DISPLAY_TZ)
     return (
         '<div class="hd"><div class="vd v-%s">%s<div><span class="vt">%s</span><span class="sm">%s</span></div></div>'
         '<div class="id"><span class="call">%s</span><span class="sm">%s &middot; %s &middot; v%s</span></div>'
         '<div class="clk"><span id="clk">%s</span><span class="sm" id="dt">%s</span></div></div>'
-        '<div class="lamps">%s</div><div class="strip">%s</div><div class="cards">%s%s%s%s%s%s</div>'
+        '<div class="lamps" style="grid-template-columns:repeat(%d,1fr)">%s</div><div class="strip">%s</div><div class="cards">%s%s%s%s%s%s</div>'
         '<span id="lvl" data-l="%s" data-s="%s" hidden></span>'
     ) % (vcls, led(vcls, True), e(m["verdict"]), m["checked"],
          e(info.get("NodeCall", NODE_NAME)), e(info.get("Alias", "")), e(info.get("Locator", "")),
          e(info.get("Version", "?")), nowdt.strftime("%H:%M"), nowdt.strftime("%a %d %b"),
-         lamps, "".join(m["slots"]),
+         ncol, lamps, "".join(m["slots"]),
          card("Forwarding", fw, "No partners yet"),
          card("Heard IP &middot; port %s" % e(IP_PORT), heard(IP_PORT), "Nothing heard", 5),
          card("Heard VHF &middot; port %s" % e(VHF_PORT), heard(VHF_PORT), "Nothing heard (radio off?)", 5),
@@ -2098,7 +2238,9 @@ def mail_page(inner, title="Mail", tab="inbox", refresh=False):
         extra = " (%d)" % unread if f == "inbox" and unread else ""
         nav.append('<a href="/mail?f=%s"%s>%s%s</a>' % (f, ' class="on"' if tab == f else "", label, extra))
     nav.append('<a href="/mail/compose"%s>New message</a>' % (' class="on"' if tab == "new" else ""))
+    nav.append('<a href="/winlink" target="_blank">Winlink</a>')
     nav.append('<a href="/chat">Chat</a>')
+    nav.append('<a href="/term">Terminal</a>')
     nav.append('<a href="/control">Control</a>')
     nav.append('<a href="%s/WebMail" target="_blank">WebMail</a>' % e(BPQ_URL))
     meta = '<meta http-equiv="refresh" content="3">' if refresh else ""
@@ -2179,6 +2321,9 @@ def render_mail(q):
     kill_all = ""
     if items and (len(items) > len(shown) or chip or search):
         kill_all = '<button class="sbtn red" formaction="/mail/killall">Kill all %d</button>' % len(items)
+    if chip == "Held notices" or any(held_notice(m) for m in items[:200]):
+        kill_all += ('<button class="sbtn red" formaction="/mail/killheld" title="Uses the BBS command line, so it also '
+                     'reaches older notices this list can\'t show">Kill every Held notice on the BBS</button>')
     tools = (f'<form id="killform" method="post" action="/mail/kill" class="mtools">{hidden}'
              f'<label class="dim"><input type="checkbox" onclick="selAll(this)"> all on page</label>'
              f'<button id="killsel" class="sbtn red" disabled>Kill selected (0)</button>{kill_all}</form>'
@@ -2232,7 +2377,10 @@ def render_kill_confirm(path, form):
     """A plain confirmation page (no JavaScript dialogs, which browsers can silently block)."""
     one = lambda k: (form.get(k) or [""])[0]
     ids = [i for i in form.get("id", []) if i.isdigit()]
-    if path == "/mail/killall":
+    if path == "/mail/killheld":
+        what = ("every SYSTEM \"Held\" notice on the BBS, including older ones beyond what this list can show "
+                "(the BBS command L< %s, then K in batches)" % HELD_FROM)
+    elif path == "/mail/killall":
         items, _ = folder_list(one("f") or "inbox", one("t"), one("q"))
         what = "all %d messages in this view%s" % (len(items), (" (%s)" % one("t")) if one("t") else "")
     else:
@@ -2248,6 +2396,42 @@ def render_kill_confirm(path, form):
                      "Confirm kill", one("f") or "inbox")
 
 
+R_LINE = re.compile(r"^R:\S+\s+(?:\d+\s*)?@:?([A-Z0-9][A-Z0-9-]*(?:\.[#A-Z0-9-]+)*)", re.I)
+
+
+def origin_bbs(body):
+    """The sender's home BBS with its hierarchy (e.g. N0BBS.#00.GBR.EURO), from the last R: line.
+    BBSs add their R: line on top, so the bottom one is the originating BBS."""
+    last = ""
+    for l in body.replace("\r", "").split("\n")[:60]:
+        m = R_LINE.match(l.strip())
+        if m:
+            last = m.group(1).upper()
+    return last
+
+
+def reply_address(m):
+    """Where a personal reply should go. LinBPQ's SMTP entry doesn't look up the sender's home BBS
+    for a bare call, so a reply to someone on another BBS needs CALL@BBS.hierarchy, or it sits here."""
+    frm = (m.get("from") or "").strip()
+    if not frm or "@" in frm or ":" in frm:
+        return frm                           # already addressed, or an email/Winlink sender
+    home = origin_bbs(m.get("body", ""))
+    if not home or own_call(home.split(".")[0]):
+        return frm                           # local sender
+    return "%s@%s" % (frm, home)
+
+
+def strip_r_lines(body):
+    lines = body.replace("\r", "").split("\n")
+    i = 0
+    while i < len(lines) and (R_LINE.match(lines[i].strip()) or (i == 0 and not lines[i].strip())):
+        i += 1
+    while i < len(lines) and not lines[i].strip() and i < 3:
+        i += 1
+    return "\n".join(lines[i:])
+
+
 def render_compose(q, flash=""):
     if not mail_ready():
         return mail_page(setup_note())
@@ -2256,7 +2440,7 @@ def render_compose(q, flash=""):
     if src and not q.get("body"):
         try:
             m = read_msg(src)
-            quoted = "\n".join("> " + l for l in m["body"].splitlines())
+            quoted = "\n".join("> " + l for l in strip_r_lines(m["body"]).splitlines())
             if q.get("fwd"):
                 to, kind = "", "P"
                 subj = m["subject"] if m["subject"].lower().startswith("fwd:") else "Fwd: " + m["subject"]
@@ -2268,7 +2452,7 @@ def render_compose(q, flash=""):
                 if q.get("mode") == "b":
                     kind, to = "B", "%s@%s" % (m["to"].split("@")[0], BULL_AREA)
                 else:
-                    kind, to = "P", m["from"]
+                    kind, to = "P", reply_address(m)
             subj = subj[:60]
         except Exception as ex:
             flash = "Could not load the original: %s" % ex
@@ -2293,15 +2477,17 @@ HA_URL = env("HA_URL").rstrip("/")
 HA_TOKEN = env("HA_TOKEN")
 HA_SWITCH = env("HA_SWITCH")              # e.g. switch.radio_psu
 HA_POWER = env("HA_POWER")                # e.g. sensor.radio_psu_power
+HA_AMPS = env("HA_AMPS")                  # e.g. sensor.radio_psu_amperage (optional)
 HA_CYCLE_SECONDS = max(5, env_int("HA_CYCLE_SECONDS", 15))
 HA_TX_WATTS = env_int("HA_TX_WATTS", 20)   # power above this counts as transmitting
+HA_LOW_WATTS = env_int("HA_LOW_WATTS", 12)  # below this (Pi alone) the radio isn't drawing power: RADIO shows "low"
 SUMMARY_EMAIL_HOUR = env("SUMMARY_EMAIL_HOUR")   # e.g. "07" = a daily summary email at 07:00; blank = off
 SCREEN_MODES = (("normal", "Normal", "full brightness by day, dimmed at night"),
                 ("bright", "Always bright", "never dims"),
                 ("dim", "Dim", "dimmed all the time"),
                 ("off", "Off", "black; a touch or an amber/red board wakes it"))
 _PIC = {"cred": 0, "status": None, "ts": 0, "err": ""}
-_HA = {"power": None, "switch": None, "ts": 0, "err": "", "hist": [], "hist_ts": 0}
+_HA = {"power": None, "amps": None, "switch": None, "ts": 0, "err": "", "hist": [], "hist_ts": 0}
 CTRL_LOCK = threading.Lock()
 
 
@@ -2425,6 +2611,19 @@ def pi_job(action, label, body):
 
 # --- Home Assistant (optional)
 
+def ha_err_text(ex):
+    if HA_URL.rstrip("/") == BPQ_URL or HA_URL.rstrip("/").endswith(":8008"):
+        return ("The dashboard is using HA_URL=%s (line %d of settings.env), which is the LinBPQ port, not Home Assistant (usually :8123)%s"
+                % (HA_URL, SETTINGS_LINES.get("HA_URL", 0),
+                   "; the file has changed since the start, so restart the project" if settings_changed() else ""))
+    if isinstance(ex, urllib.error.HTTPError) and ex.code == 401:
+        return ("Home Assistant refused the token (401): check HA_TOKEN in settings.env, "
+                "one line, no quotes needed (Debug shows its length; a good one is about 180 characters)")
+    if isinstance(ex, urllib.error.HTTPError) and ex.code == 404:
+        return "Home Assistant says not found (404): check the entity ids and HA_URL (address only, e.g. http://192.168.x.x:8123)"
+    return str(ex)
+
+
 def ha_req(path, body=None, timeout=10):
     hdr = {"Authorization": "Bearer " + HA_TOKEN, "Content-Type": "application/json"}
     req = urllib.request.Request(HA_URL + path, data=json.dumps(body).encode() if body is not None else None,
@@ -2443,6 +2642,13 @@ def poll_ha():
                 _HA["power"] = float(s_.get("state"))
             except (TypeError, ValueError):
                 _HA["power"] = None
+        if HA_AMPS:
+            a_ = ha_req("/api/states/" + HA_AMPS)
+            try:
+                _HA["amps"] = float(a_.get("state"))
+            except (TypeError, ValueError):
+                _HA["amps"] = None
+            _HA["amps_unit"] = ((a_.get("attributes") or {}).get("unit_of_measurement") or "A")
         if HA_SWITCH:
             _HA["switch"] = ha_req("/api/states/" + HA_SWITCH).get("state")
         _HA.update(ts=time.time(), err="")
@@ -2459,7 +2665,7 @@ def poll_ha():
                     continue
             _HA.update(hist=pts, hist_ts=time.time())
     except Exception as ex:
-        _HA["err"] = str(ex)
+        _HA["err"] = ha_err_text(ex)
 
 
 def power_buckets(n=96):
@@ -2482,6 +2688,13 @@ def power_buckets(n=96):
     return out
 
 
+def amps_txt():
+    v = _HA["amps"]
+    if v is None:
+        return ""
+    return "%s %s" % (("%.2f" % v) if abs(v) < 10 else ("%.0f" % v), _HA.get("amps_unit") or "A")
+
+
 def power_svg(height=46):
     b = power_buckets()
     top = max([v for v in b if v is not None] + [HA_TX_WATTS * 1.5, 1])
@@ -2499,17 +2712,63 @@ def power_svg(height=46):
             % (n * 4, height, height, "".join(bars)), tx)
 
 
-def ha_power_cycle(rowid):
+HA_SHUTDOWN_WAIT = env_int("HA_SHUTDOWN_WAIT", 120)   # seconds to wait for a clean Pi shutdown
+
+
+def _pi_answers():
+    try:
+        pic("/status", timeout=4)
+        return True
+    except Exception:
+        return False
+
+
+def pi_clean_shutdown(rowid):
+    """Ask pi-control for a clean power-off and wait until the Pi has gone quiet.
+    Returns a note for the log; never raises (a hung Pi must still be power-cycled)."""
+    st = pic_status(0)
+    if not st:
+        return "Pi not answering (hung?), so no clean shutdown possible"
+    if not st.get("available", {}).get("shutdown"):
+        return "pi-control is too old for a clean shutdown (paste the new pi-control line on the Pi)"
+    try:
+        pic("/run", {"action": "shutdown"})
+    except Exception as ex:
+        return "clean shutdown refused: %s" % ex
+    act_finish(rowid, "running", "shutting the Pi down cleanly")
+    time.sleep(10)
+    end, gone = time.time() + HA_SHUTDOWN_WAIT, 0
+    while time.time() < end:
+        gone = 0 if _pi_answers() else gone + 1
+        if gone >= 2:
+            time.sleep(15)                 # let the SD card finish writing after the network goes
+            return "Pi shut down cleanly"
+        time.sleep(5)
+    return "Pi still answering after %d s, switching anyway" % HA_SHUTDOWN_WAIT
+
+
+def ha_power(rowid, mode):
+    """mode: cycle (clean shutdown, off, wait, on), hard (off, wait, on at once), off (clean shutdown, off)."""
     def run():
+        note = ""
         try:
+            if mode in ("cycle", "off"):
+                note = pi_clean_shutdown(rowid) + "; "
+            act_finish(rowid, "running", note + "mains off")
             ha_req("/api/services/switch/turn_off", {"entity_id": HA_SWITCH})
-            time.sleep(HA_CYCLE_SECONDS)
-            ha_req("/api/services/switch/turn_on", {"entity_id": HA_SWITCH})
-            time.sleep(3)
-            st = ha_req("/api/states/" + HA_SWITCH).get("state")
-            act_finish(rowid, "ok" if st == "on" else "failed", "off %d s, then on; switch now %s" % (HA_CYCLE_SECONDS, st))
+            if mode == "off":
+                time.sleep(3)
+                st = ha_req("/api/states/" + HA_SWITCH).get("state")
+                act_finish(rowid, "ok" if st == "off" else "failed", note + "mains switched off (switch now %s)" % st)
+            else:
+                time.sleep(HA_CYCLE_SECONDS)
+                ha_req("/api/services/switch/turn_on", {"entity_id": HA_SWITCH})
+                time.sleep(3)
+                st = ha_req("/api/states/" + HA_SWITCH).get("state")
+                act_finish(rowid, "ok" if st == "on" else "failed",
+                           note + "mains off %d s, then on (switch now %s); the node is back in a minute or two" % (HA_CYCLE_SECONDS, st))
         except Exception as ex:
-            act_finish(rowid, "failed", "Home Assistant: %s (check the switch in HA)" % ex)
+            act_finish(rowid, "failed", note + "Home Assistant: %s (check the switch in HA)" % ex)
         _HA["hist_ts"] = 0
         poll_ha()
     threading.Thread(target=run, daemon=True).start()
@@ -2592,9 +2851,11 @@ CTRL_ACTIONS = {
     "fwd-pause-all": ("Pause all forwarding", "Stops our outgoing forwarding calls to every partner (%s). Mail queues until you resume.", "Pause all", True, True),
     "fwd-resume-all": ("Resume all forwarding", "Turns outgoing forwarding back on for %s.", "Resume all", False, True),
     "screen": ("Screen", "", "", False, False),
-    "power-cycle": ("Power-cycle the radio", "Home Assistant turns the radio's mains switch OFF, waits %d seconds and turns it ON again. This switches the radio's 12 V supply; the Pi is on its own supply and keeps running." % HA_CYCLE_SECONDS, "Power-cycle the radio", True, True),
-    "power-off": ("Turn the radio OFF", "Home Assistant turns the radio's mains switch OFF. The radio stays off (no RF) until you turn it on again.", "Turn radio off", True, True),
-    "power-on": ("Turn the radio ON", "Home Assistant turns the radio's mains switch ON.", "Turn radio on", False, True),
+    "winlink-check": ("Winlink send / receive", "", "", False, False),
+    "power-cycle": ("Power-cycle the BBS", "The Pi and the radio share the 12 V supply on this switch. The Pi is shut down cleanly first (up to %d s), then Home Assistant turns the mains OFF, waits %d seconds and turns it ON again. If the Pi doesn't answer or doesn't finish shutting down, the mains is cycled anyway. The node, kiosk and dashboard data stop for a couple of minutes." % (HA_SHUTDOWN_WAIT, HA_CYCLE_SECONDS), "Power-cycle the BBS", True, True),
+    "power-hard": ("Hard reset (cut the power now)", "Home Assistant cuts the mains to the Pi AND the radio straight away, with no clean shutdown, then turns it back on after %d seconds. Only for a hung Pi: cutting power while the Pi is writing can corrupt the SD card." % HA_CYCLE_SECONDS, "Hard reset now", True, True),
+    "power-off": ("Turn the whole BBS OFF", "The Pi is shut down cleanly, then Home Assistant turns the mains OFF. The Pi AND the radio stay off: no node, no RF, no kiosk, no nightly backup, and this dashboard can't reach the node, until you turn the mains on again here or in Home Assistant.", "Turn the BBS off", True, True),
+    "power-on": ("Turn the BBS ON", "Home Assistant turns the mains ON. The Pi boots and the node is back in a minute or two.", "Turn the BBS on", False, True),
 }
 
 
@@ -2621,7 +2882,7 @@ def partners_now():
 
 def control_page(inner, title="Control", refresh=0):
     meta = '<meta http-equiv="refresh" content="%d">' % refresh if refresh else ""
-    nav = ['<a href="/">&larr; Status</a>', '<a href="/mail">Mail</a>', '<a href="/chat">Chat</a>', '<a href="/control" class="on">Control</a>',
+    nav = ['<a href="/">&larr; Status</a>', '<a href="/mail">Mail</a>', '<a href="/chat">Chat</a>', '<a href="/term">Terminal</a>', '<a href="/control" class="on">Control</a>',
            '<a href="%s/Node/NodeIndex.html" target="_blank">Node web</a>' % e(BPQ_URL)]
     return f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">{meta}
 <title>{e(NODE_NAME)} {e(title)}</title><style>{SCSS}{MCSS}{MCSS2}{CCSS}</style></head><body><div class="wrap">
@@ -2699,7 +2960,7 @@ def render_control(q):
          cbtn("reboot", "Reboot the Pi", "", "red", disabled=off, title=why),
          cbtn("sdclone", "Clone SD card", disabled=off or not sd, title=why or ("" if sd else "not set up (needs /usr/local/sbin/bpq-sdclone on the Pi)")),
          '</div><div class="hint">%s</div></div>' % ("SD clone is ready." if sd else
-                                                    "SD clone: add your own /usr/local/sbin/bpq-sdclone script to enable it.")]
+                                                    "SD clone: install pi/sd-clone on the Pi to enable it.")]
     cards.append("".join(c))
 
     # --- screen
@@ -2718,14 +2979,17 @@ def render_control(q):
         sw = _HA["switch"]
         c = ['<div class="card"><h3>Radio power (Home Assistant)</h3>',
              '<div class="hint">Mains switch: <b>%s</b>%s%s</div>' % (
-                 e(sw or "?"), (" &middot; %.0f W now" % _HA["power"]) if _HA["power"] is not None else "",
+                 e(sw or "?"), ((" &middot; %.0f W now" % _HA["power"]) if _HA["power"] is not None else "")
+                 + ((" &middot; " + e(amps_txt())) if amps_txt() else ""),
                  (" &middot; <span class='errmsg'>%s</span>" % e(_HA["err"])) if _HA["err"] else ""),
              svg, '<div class="hint">Last 24 h, highest power per 15 min; amber = above %d W (transmitting), %d slots.</div>' % (HA_TX_WATTS, tx) if HA_POWER else ""]
         if HA_SWITCH:
             c.append('<div class="cbtns">%s%s%s</div>' % (
-                cbtn("power-cycle", "Power-cycle the radio", "", "red"),
-                cbtn("power-on", "Turn on") if sw == "off" else cbtn("power-off", "Turn off"), ""))
-            c.append('<div class="hint">Last resort for a hung radio. The Pi is on its own supply.</div>')
+                cbtn("power-cycle", "Power-cycle (clean)", "", "red"),
+                cbtn("power-hard", "Hard reset", "", "red"),
+                cbtn("power-on", "Turn on") if sw == "off" else cbtn("power-off", "Turn off")))
+            c.append('<div class="hint">This switch feeds the Pi AND the radio. Power-cycle shuts the Pi down cleanly first '
+                     '(and cycles anyway if the Pi is hung); Hard reset cuts the power at once.</div>')
         c.append("</div>")
         cards.append("".join(c))
     else:
@@ -2733,6 +2997,16 @@ def render_control(q):
                      'HA_POWER to the compose to show the radio mains switch and power reading from Home Assistant, with a '
                      'power-cycle button.</div></div>')
 
+    if WL_PAT_URL:
+        last = float(kv_get("wl_last_check", 0) or 0)
+        cards.append('<div class="card"><h3>Winlink mail (%s)</h3><div class="hint">%s unread of %d in the inbox &middot; '
+                     'last send/receive %s%s &middot; automatic every %s%s</div><div class="cbtns">%s'
+                     '<a class="sbtn" href="/winlink" target="_blank">Open Winlink mail</a></div></div>' % (
+                         e(WL_ALIAS), "?" if WL["unread"] is None else WL["unread"], WL["total"],
+                         (short_ago(last) + " ago") if last else "never", (": " + e(WL["last_result"])) if WL["last_result"] else "",
+                         ("%d min" % WL_CHECK_MINUTES) if WL_CHECK_MINUTES else "(off)",
+                         ("<br><span class='errmsg'>%s</span>" % e(WL["err"])) if WL["err"] else "",
+                         cbtn("winlink-check", "Checking..." if WL["checking"] else "Send / receive now", disabled=WL["checking"])))
     out.append('<div class="cgrid">%s</div>' % "".join(cards))
 
     # --- action log
@@ -2781,6 +3055,10 @@ def render_ctrl_confirm(a, t):
 def ctrl_do(a, t):
     """Carry out one confirmed action. Returns the flash text."""
     title, what, button, red, confirm, calls = ctrl_describe(a, t)
+    if a == "winlink-check":
+        if not WL_PAT_URL:
+            raise RuntimeError("Winlink is not set up")
+        return "Winlink send/receive started; it takes a minute or so." if wl_check_start() else "A Winlink check is already running."
     if a == "clear-alerts":
         kv_set("alerts_cleared", time.time())
         act_log(a)
@@ -2791,15 +3069,17 @@ def ctrl_do(a, t):
         kv_set("screen_mode", t)
         act_log(a, t)
         return "Kiosk screen set to %s." % dict((m_[0], m_[1]) for m_ in SCREEN_MODES)[t]
-    if a in ("power-cycle", "power-on", "power-off"):
+    if a in ("power-cycle", "power-hard", "power-on", "power-off"):
         if not (ha_on() and HA_SWITCH):
             raise RuntimeError("Home Assistant is not set up")
-        rowid = act_log(a, HA_SWITCH, "running", "asking Home Assistant")
-        if a == "power-cycle":
-            ha_power_cycle(rowid)
-            return "Power-cycling the radio: off for %d seconds, then on. Watch the action log." % HA_CYCLE_SECONDS
-        ha_switch(rowid, a == "power-on")
-        return "Radio switched %s." % ("on" if a == "power-on" else "off")
+        rowid = act_log(a, HA_SWITCH, "running", "starting")
+        if a == "power-on":
+            ha_switch(rowid, True)
+            return "Mains switched on; the node is back in a minute or two."
+        ha_power(rowid, {"power-cycle": "cycle", "power-hard": "hard", "power-off": "off"}[a])
+        return {"power-cycle": "Power-cycle started: clean Pi shutdown first, then the mains. Watch the action log.",
+                "power-hard": "Hard reset: mains off for %d seconds, then on." % HA_CYCLE_SECONDS,
+                "power-off": "Shutting the Pi down cleanly, then the mains goes off."}[a]
     with CTRL_LOCK:
         if a.startswith("fwd-"):
             if not calls:
@@ -2972,6 +3252,94 @@ def chat_poll(after):
     return json.dumps({"state": CHAT["state"], "err": CHAT["err"], "lines": lines})
 
 
+
+# ---------------------------------------------------------------- kill Held notices through the BBS command line
+# The mail API list stops at about 244 KB (newest first) and still includes killed messages, so older
+# notices sit beyond its reach until housekeeping purges the killed ones; the BBS "L<" listing has no limit.
+
+HELD_FROM = env("HELD_FROM", "SYSTEM")
+HELD_LINE = re.compile(r"^(\d+)\s+\d\d-\w{3}\s+[PBT]([A-Z])\s+\d+\s.*\bHeld - ", re.M)
+BBS_PROMPT = re.compile(r"de [A-Z0-9-]+>\s*\Z")
+
+
+def bbs_login():
+    """Telnet to the node as NODE_USER and enter the BBS. Returns the socket."""
+    if not (NODE_USER and NODE_PASS):
+        raise RuntimeError("needs NODE_USER/NODE_PASS")
+    s = socket.create_connection((CHAT_HOST, CHAT_PORT), timeout=10)
+    _, buf = _chat_expect(s, "", r"(user|login|call\w*)\s*:?\s*\Z", 15)
+    s.sendall(NODE_USER.encode("latin-1") + b"\r")
+    _, buf = _chat_expect(s, buf, r"password\s*:?\s*\Z", 15)
+    s.sendall(NODE_PASS.encode("latin-1") + b"\r")
+    end = time.time() + 8
+    while time.time() < end:
+        buf, more = _chat_recv(s, buf, 1.5)
+        if not more and buf.strip():
+            break
+    if re.search(r"(invalid|incorrect|failed|bad|wrong)\W+(user|pass|login)|(password|user)\s*:?\s*\Z", buf, re.I):
+        raise RuntimeError("Telnet login refused for %s" % NODE_USER)
+    if not BBS_PROMPT.search(buf):
+        s.sendall(b"BBS\r")
+        bbs_cmd(s, None, 30)
+    return s
+
+
+def bbs_cmd(s, cmd, timeout=120):
+    if cmd is not None:
+        s.sendall(cmd.encode("latin-1") + b"\r")
+    buf, end = "", time.time() + timeout
+    while not BBS_PROMPT.search(buf):
+        if time.time() > end:
+            raise TimeoutError("no BBS prompt after %r" % cmd)
+        buf, more = _chat_recv(s, buf, 1.0)
+        if re.search(r"(continue|<cr>|more\?)\W*\Z", buf[-60:], re.I):
+            s.sendall(b"\r")
+    if "needs SYSOP" in buf or "sysop status" in buf.lower():
+        raise RuntimeError("%s is not a BBS sysop" % NODE_USER)
+    return buf
+
+
+def _held_job():
+    s = None
+    try:
+        s = bbs_login()
+        JOB["note"] = "Held notices (listing them on the BBS)"
+        listing = bbs_cmd(s, "L< " + HELD_FROM, 300)
+        nums = [n for n, st in HELD_LINE.findall(listing) if st not in ("K", "D")]
+        JOB.update(total=len(nums), note="Held notices on the BBS")
+        for i in range(0, len(nums), 25):
+            if not JOB["running"]:
+                break
+            chunk = nums[i:i + 25]
+            r = bbs_cmd(s, "K " + " ".join(chunk), 120)
+            k = len(re.findall(r"Killed", r))
+            JOB["done"] += k
+            JOB["failed"] += len(chunk) - k
+            JOB["ts"] = time.time()
+        try:
+            s.sendall(b"B\r")
+        except Exception:
+            pass
+    except Exception as ex:
+        JOB["err"] = str(ex)
+    finally:
+        if s:
+            try:
+                s.close()
+            except Exception:
+                pass
+        JOB.update(running=False, ts=time.time())
+        with LOCK:
+            STATE["msgs_ts"] = 0
+
+
+def start_kill_held():
+    if JOB["running"]:
+        raise RuntimeError("a kill is already running")
+    JOB.update(running=True, total=0, done=0, failed=0, note="Held notices", ts=time.time(), err="")
+    threading.Thread(target=_held_job, daemon=True).start()
+
+
 CHCSS = """
 .chatwin{background:#0f1822;border:1px solid #1f2b3a;border-radius:8px;height:62vh;overflow-y:auto;padding:8px 10px;font:13px/1.45 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-word}
 .chatwin .l{padding:1px 0}.chatwin .h{color:#5f6d80;margin-right:8px}
@@ -3016,7 +3384,7 @@ poll(); setInterval(poll, 2500);
 def render_chat():
     chat_ensure()
     nav = ['<a href="/">&larr; Status</a>', '<a href="/mail">Mail</a>', '<a href="/chat" class="on">Chat</a>',
-           '<a href="/control">Control</a>']
+           '<a href="/term">Terminal</a>', '<a href="/control">Control</a>']
     who = CHAT_USER.upper() or "?"
     return f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{e(NODE_NAME)} chat</title><style>{SCSS}{MCSS}{MCSS2}{CCSS}{CHCSS}</style></head><body><div class="wrap">
@@ -3032,11 +3400,294 @@ def render_chat():
 </div>{CHAT_JS}</body></html>"""
 
 
+
+# ---------------------------------------------------------------- terminal (a plain Telnet session to the node)
+
+TERM_IDLE_MIN = max(2, env_int("TERM_IDLE_MIN", 15))   # close a session this long after its page stops polling
+TERM_LOGINS = {
+    # two tabs: your own call (BBS login) and the node's sysop login
+    "me": ((env("TERM_ME_USER") or BBS_USER or "Me").upper(), env("TERM_ME_USER") or BBS_USER, env("TERM_ME_PASS") or BBS_PASS),
+    "sysop": (NODE_NAME.upper(), env("TERM_SYSOP_USER") or NODE_USER, env("TERM_SYSOP_PASS") or NODE_PASS),
+}
+TERMS = {}
+TERM_LOCK = threading.Lock()
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Z0-9]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def term_add(t, text, kind="in"):
+    if not text:
+        return
+    with TERM_LOCK:
+        t["seq"] += 1
+        t["out"].append({"n": t["seq"], "t": text, "k": kind})
+        size = sum(len(x["t"]) for x in t["out"])
+        while size > 200000 and len(t["out"]) > 1:
+            size -= len(t["out"].pop(0)["t"])
+
+
+def _term_clean(txt):
+    txt = txt.replace("\r\n", "\n").replace("\n\r", "\n").replace("\r", "\n")
+    return ANSI.sub("", txt)
+
+
+def _term_run(key, gen):
+    t = TERMS[key]
+    label, user, pw = TERM_LOGINS[key]
+    s = None
+    mine = lambda: t["gen"] == gen          # a Reconnect starts a new session; this one then stops quietly
+    try:
+        if not (user and pw):
+            raise RuntimeError("no login for %s in settings.env" % label)
+        term_add(t, "Connecting to %s:%d as %s...\n" % (CHAT_HOST, CHAT_PORT, user), "sys")
+        s = socket.create_connection((CHAT_HOST, CHAT_PORT), timeout=10)
+        t["sock"] = s
+        got, rest = _chat_expect(s, "", r"(user|login|call\w*)\s*:?\s*\Z", 15)
+        term_add(t, _term_clean(got))
+        s.sendall(user.encode("latin-1") + b"\r")
+        term_add(t, user + "\n", "me")
+        got, rest = _chat_expect(s, rest, r"(password|user|login|call\w*)\s*:?\s*\Z", 15)
+        if not re.search(r"password\s*:?\s*\Z", got, re.I):
+            term_add(t, _term_clean(got))
+            raise RuntimeError("the node asked for the user name again: %s is not a Telnet user on the node "
+                               "(it needs a USER= line on the Telnet port, or set TERM_%s_USER / TERM_%s_PASS "
+                               "in settings.env)" % (user, key.upper(), key.upper()))
+        term_add(t, _term_clean(got))
+        s.sendall(pw.encode("latin-1") + b"\r")
+        term_add(t, "********\n", "me")
+        if not mine():
+            return
+        t["state"] = "on"
+        if rest:
+            term_add(t, _term_clean(rest))
+        while t["state"] == "on" and mine():
+            if time.time() - t["seen"] > TERM_IDLE_MIN * 60:
+                term_add(t, "\n[closed: page not open for %d min]\n" % TERM_IDLE_MIN, "sys")
+                break
+            buf, more = _chat_recv(s, "", 1.0)
+            if more:
+                term_add(t, _term_clean(buf))
+    except Exception as ex:
+        if mine():
+            t["err"] = str(ex)
+            term_add(t, "\n[%s]\n" % ex, "sys")
+    finally:
+        if mine():
+            t["state"] = "off"
+            t["sock"] = None
+        if s:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
+def term_get(key, start=True):
+    if key not in TERM_LOGINS:
+        raise KeyError(key)
+    with TERM_LOCK:
+        t = TERMS.setdefault(key, {"seq": 0, "out": [], "state": "off", "err": "", "sock": None, "seen": time.time(),
+                                   "gen": 0})
+        t["seen"] = time.time()
+        if not (start and t["state"] == "off"):
+            return t
+        t["gen"] += 1
+        t.update(state="connecting", err="", sock=None)
+        gen = t["gen"]
+    threading.Thread(target=_term_run, args=(key, gen), daemon=True).start()
+    return t
+
+
+def term_send(key, text):
+    t = term_get(key, start=False)
+    s = t.get("sock")
+    if t["state"] != "on" or not s:
+        raise RuntimeError("not connected (press Reconnect)")
+    s.sendall(text.replace("\n", "\r").encode("latin-1", "replace") + b"\r")
+    term_add(t, text + "\n", "me")
+
+
+def term_close(key):
+    t = term_get(key, start=False)
+    s = t.get("sock")
+    if s and t["state"] == "on":
+        try:
+            s.sendall(b"BYE\r")
+            term_add(t, "BYE\n", "me")
+            time.sleep(0.5)
+        except Exception:
+            pass
+    with TERM_LOCK:
+        t["gen"] += 1                       # the running thread stops quietly
+        t["state"], t["sock"] = "off", None
+    if s:
+        try:
+            s.close()
+        except Exception:
+            pass
+    term_add(t, "[disconnected]\n", "sys")
+
+
+def term_poll(key, after):
+    t = term_get(key, start=False)
+    with TERM_LOCK:
+        if after > t["seq"]:
+            after = 0
+        out = [x for x in t["out"] if x["n"] > after]
+    return json.dumps({"out": out, "state": t["state"], "err": t["err"]})
+
+
+TMCSS = """
+.termwin{background:#05080c;border:1px solid #1f2b3a;border-radius:8px;height:64vh;overflow-y:auto;padding:8px 10px;
+ font:13px/1.35 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-word;color:#cfe3cf}
+.termwin .me{color:#93c5fd}.termwin .sys{color:#fcd38d;font-style:italic}
+.tabs2{display:flex;gap:6px;margin:6px 0}
+"""
+
+TERM_JS = """<script>
+var KEY = document.body.getAttribute('data-k'), last = 0, win = document.getElementById('win'), st = document.getElementById('cst');
+var hist = [], hi = 0;
+function add(x) { var s = document.createElement('span'); s.className = x.k; s.textContent = x.t; win.appendChild(s); }
+function poll() {
+  fetch('/term/poll?as=' + KEY + '&after=' + last, {cache: 'no-store'}).then(function (r) { return r.json(); }).then(function (j) {
+    var atEnd = win.scrollTop + win.clientHeight >= win.scrollHeight - 40;
+    if (j.out.length && j.out[0].n <= last) { win.textContent = ''; }
+    j.out.forEach(function (x) { add(x); last = x.n; });
+    if (j.out.length && atEnd) win.scrollTop = win.scrollHeight;
+    st.textContent = j.state === 'on' ? 'connected' : (j.state === 'connecting' ? 'connecting...' : 'disconnected');
+  }).catch(function () { st.textContent = 'dashboard not reachable'; });
+}
+function post(path, text) {
+  var b = new URLSearchParams(); b.set('as', KEY); if (text !== undefined) b.set('text', text);
+  return fetch(path, {method: 'POST', body: b}).then(function (r) { return r.text(); }).then(function (t) {
+    if (t !== 'ok') add({k: 'sys', t: '[' + t + ']\\n'}); poll();
+  });
+}
+var inp = document.getElementById('cmd');
+document.getElementById('tf').addEventListener('submit', function (ev) {
+  ev.preventDefault(); var v = inp.value; if (v) { hist.push(v); hi = hist.length; }
+  post('/term/send', v); inp.value = ''; inp.focus(); win.scrollTop = win.scrollHeight;
+});
+inp.addEventListener('keydown', function (ev) {
+  if (ev.key === 'ArrowUp' && hi > 0) { hi--; inp.value = hist[hi]; ev.preventDefault(); }
+  if (ev.key === 'ArrowDown') { if (hi < hist.length - 1) { hi++; inp.value = hist[hi]; } else { hi = hist.length; inp.value = ''; } ev.preventDefault(); }
+});
+document.querySelectorAll('button[data-cmd]').forEach(function (b) {
+  b.addEventListener('click', function () { post('/term/send', b.getAttribute('data-cmd')); inp.focus(); });
+});
+document.getElementById('bye').addEventListener('click', function () { post('/term/close'); });
+document.getElementById('rc').addEventListener('click', function () { post('/term/open'); });
+poll(); setInterval(poll, 1000);
+</script>"""
+
+
+def render_term(q):
+    key = (q.get("as") or "me").lower()
+    if key not in TERM_LOGINS:
+        key = "me"
+    label, user, _pw = TERM_LOGINS[key]
+    term_get(key)
+    nav = ['<a href="/">&larr; Status</a>', '<a href="/mail">Mail</a>', '<a href="/chat">Chat</a>',
+           '<a href="/term" class="on">Terminal</a>', '<a href="/control">Control</a>']
+    tabs = "".join('<a class="sbtn%s" href="/term?as=%s">%s</a>' % (" on" if k == key else "", k, e(v[0]))
+                   for k, v in TERM_LOGINS.items())
+    cmds = [("BBS", "BBS"), ("CHAT", "CHAT"), ("NODES", "NODES"), ("PORTS", "PORTS"), ("USERS", "USERS"),
+            ("MHEARD %d" % VHF_PORT, "MH %d" % VHF_PORT), ("?", "?"), ("Enter", "")]
+    cb = "".join('<button class="sbtn" type="button" data-cmd="%s">%s</button>' % (e(c), e(l)) for l, c in cmds)
+    return f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{e(NODE_NAME)} terminal ({e(label)})</title><style>{SCSS}{MCSS}{MCSS2}{CCSS}{CHCSS}{TMCSS}
+.sbtn.on{{background:#2563eb;color:#fff;border-color:#2563eb}}</style></head><body data-k="{e(key)}"><div class="wrap">
+<div class="top"><span class="call">{e(NODE_NAME)}</span><span class="alias">terminal &middot; logged in as {e(user or '?')}</span></div>
+<nav class="nav">{''.join(nav)}</nav>
+<div class="tabs2">{tabs}<span class="cstate" id="cst">connecting...</span></div>
+<div class="cbtns">{cb}<button class="sbtn" type="button" id="rc">Reconnect</button><button class="sbtn" type="button" id="bye">Disconnect (BYE)</button></div>
+<div class="termwin" id="win"></div>
+<form class="chatbar" id="tf" method="post" action="/term/send"><input id="cmd" name="text" autocomplete="off" maxlength="250" placeholder="Type a node command and press Enter (Enter on its own sends a blank line; Up/Down = history)" autofocus>
+<button class="btn">Send</button></form>
+<div class="hint">A Telnet session to the node ({e(CHAT_HOST)}:{CHAT_PORT}) from the NAS. Each login is its own session, so you can have both open in two browser tabs.
+It stays connected while this page is open and closes {TERM_IDLE_MIN} min after you leave it.</div>
+</div>{TERM_JS}</body></html>"""
+
+
+# ---------------------------------------------------------------- Winlink (Pat, in its own container in this compose)
+
+WL_PAT_URL = env("WL_PAT_URL", "").rstrip("/")   # blank = Winlink off
+WL_WEB_PORT = env_int("WL_WEB_PORT", 8091)          # host port of Pat's own web page
+WL_ALIAS = env("WL_ALIAS", "node")                # Pat connect alias (set up by the Pat container)
+WL_CHECK_MINUTES = env_int("WL_CHECK_MINUTES", 60)  # automatic send/receive; 0 = off
+WL = {"unread": None, "total": 0, "ts": 0, "err": "", "last_check": 0, "last_result": "", "last_ok": None,
+      "checking": False}
+
+
+def wl_get(path, timeout=10):
+    with urllib.request.urlopen(WL_PAT_URL + path, timeout=timeout) as r:
+        return r.read()
+
+
+def poll_winlink():
+    if not WL_PAT_URL or not due("winlink", 300):
+        return
+    try:
+        box = json.loads(wl_get("/api/mailbox/in") or b"[]") or []
+        WL.update(unread=sum(1 for m in box if m.get("Unread")), total=len(box), ts=time.time(), err="")
+    except Exception as ex:
+        WL.update(err=("Pat container not answering (%s): it may still be installing after a re-paste; "
+                       "see the linbpq-pat log in Docker" % ex) if isinstance(ex, urllib.error.URLError)
+                  and not isinstance(ex, urllib.error.HTTPError) else str(ex), ts=time.time())
+    last = float(kv_get("wl_last_check", 0) or 0)
+    if WL_CHECK_MINUTES > 0 and not WL["checking"] and time.time() - last > WL_CHECK_MINUTES * 60:
+        wl_check_start()
+
+
+def _wl_check():
+    try:
+        kv_set("wl_last_check", time.time())
+        r = json.loads(wl_get("/api/connect?url=" + urllib.parse.quote(WL_ALIAS), timeout=600) or b"{}")
+        WL.update(last_ok=True, last_result="OK, %d received" % int(r.get("NumReceived", 0) or 0))
+    except urllib.error.HTTPError as ex:
+        WL.update(last_ok=False, last_result="failed: %s" % (ex.read().decode("utf-8", "replace").strip().splitlines() or ["HTTP %s" % ex.code])[0])
+    except Exception as ex:
+        WL.update(last_ok=False, last_result="failed: %s" % ex)
+    finally:
+        WL.update(checking=False, last_check=time.time())
+        _DUE.pop("winlink", None)
+        try:
+            act_log("winlink-check", WL_ALIAS, "ok" if WL["last_ok"] else "failed", WL["last_result"])
+        except Exception:
+            pass
+
+
+def wl_check_start():
+    if WL["checking"]:
+        return False
+    WL["checking"] = True
+    threading.Thread(target=_wl_check, daemon=True).start()
+    return True
+
+
+def wl_summary():
+    if not WL_PAT_URL:
+        return None
+    if WL["err"] and WL["unread"] is None:
+        return "Winlink not reachable"
+    last = float(kv_get("wl_last_check", 0) or 0)
+    bits = []
+    if WL["unread"]:
+        bits.append("%d Winlink unread" % WL["unread"])
+    if WL["checking"]:
+        bits.append("checking Winlink")
+    elif WL["last_ok"] is False:
+        bits.append("Winlink check failed")
+    elif last:
+        bits.append("WL checked %s ago" % short_ago(last))
+    return " &middot; ".join(bits)
+
+
 def render_debug():
     with LOCK:
         raw = dict(STATE["raw"])
         errs = dict(STATE["errors"])
     parts = ["<!doctype html><html><head><meta charset='utf-8'><title>debug</title><style>%s pre{white-space:pre-wrap;font-size:12px;background:#f7f7f9;padding:8px;max-height:400px;overflow:auto}</style></head><body><main style='display:block'>" % CSS]
+    parts.append("<section><h2>Settings file</h2><pre>%s</pre></section>" % e(settings_report()))
     parts.append("<section><h2>Settings</h2><pre>%s</pre>" % e(json.dumps({
         "BPQ_URL": BPQ_URL, "NODE_USER": NODE_USER, "NODE_PASS set": bool(NODE_PASS), "BBS_USER": BBS_USER,
         "BBS_PASS set": bool(BBS_PASS), "PERSONAL_CALLS": PERSONAL_CALLS, "IP_PORT": IP_PORT, "VHF_PORT": VHF_PORT,
@@ -3087,6 +3738,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, render_control(q))
             if u.path == "/chat":
                 return self.send(200, render_chat())
+            if u.path == "/winlink":
+                host = (self.headers.get("Host") or "").rsplit(":", 1)[0] or "localhost"
+                self.send_response(302)
+                self.send_header("Location", "http://%s:%d/" % (host, WL_WEB_PORT))
+                self.end_headers()
+                return
+            if u.path == "/term":
+                return self.send(200, render_term(q))
+            if u.path == "/term/poll":
+                return self.send(200, term_poll((q.get("as") or "").lower(), int(q.get("after", "0") or 0)), "application/json")
             if u.path == "/chat/poll":
                 return self.send(200, chat_poll(int(q.get("after", "0") or 0)), "application/json")
             return self.send(200, render_status())
@@ -3099,18 +3760,20 @@ class Handler(BaseHTTPRequestHandler):
         host = self.headers.get("Host", "")
         if origin and urllib.parse.urlparse(origin).netloc != host:
             return self.send(403, "forbidden")
-        if self.path in ("/mail/kill", "/mail/killall", "/mail/stop"):
+        if self.path in ("/mail/kill", "/mail/killall", "/mail/stop", "/mail/killheld"):
             n = int(self.headers.get("Content-Length", 0) or 0)
             form = urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace"))
             one = lambda k: (form.get(k) or [""])[0]
             back = one("back") or mail_qs(f=one("f"), t=one("t"), q=one("q"))
             ids = [i for i in form.get("id", []) if i.isdigit()]
             flash = ""
-            if self.path != "/mail/stop" and one("confirm") != "1" and (ids or self.path == "/mail/killall"):
+            if self.path != "/mail/stop" and one("confirm") != "1" and (ids or self.path in ("/mail/killall", "/mail/killheld")):
                 return self.send(200, render_kill_confirm(self.path, form))
             try:
                 if self.path == "/mail/stop":
                     JOB["running"] = False
+                elif self.path == "/mail/killheld":
+                    start_kill_held()
                 elif self.path == "/mail/killall":
                     start_kill(None, one("f") or "inbox", one("t"), one("q"), note="all in this view")
                 elif len(ids) == 1:
@@ -3129,6 +3792,31 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Location", "/mail?" + back + ("&" + urllib.parse.urlencode({"flash": flash}) if flash else ""))
             self.end_headers()
             return
+        if self.path in ("/term/send", "/term/close", "/term/open"):
+            n = int(self.headers.get("Content-Length", 0) or 0)
+            form = {k: v[0] for k, v in urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace"),
+                                                             keep_blank_values=True).items()}
+            key = (form.get("as") or "").lower()
+            try:
+                if self.path == "/term/send":
+                    term_send(key, form.get("text", ""))
+                elif self.path == "/term/close":
+                    term_close(key)
+                else:
+                    term_close(key)
+                    time.sleep(1.2)
+                    term_get(key)
+                res = "ok"
+            except KeyError:
+                res = "unknown login"
+            except Exception as ex:
+                res = "Not sent: %s" % ex
+            if "text/html" in (self.headers.get("Accept") or ""):
+                self.send_response(303)
+                self.send_header("Location", "/term?as=" + urllib.parse.quote(key))
+                self.end_headers()
+                return
+            return self.send(200, res, "text/plain; charset=utf-8")
         if self.path == "/chat/send":
             n = int(self.headers.get("Content-Length", 0) or 0)
             form = {k: v[0] for k, v in urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace")).items()}

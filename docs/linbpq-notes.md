@@ -29,6 +29,7 @@ LinBPQ 6.0.24.71 and 6.0.25.41 builds. They may help anyone else scripting again
 - **Reading a message** is `GET /WebMail/WM?KEY&NUM`, and the text is in `<textarea id="txt">`. This marks personal mail read if it is addressed to you. Bulletins stay as they are.
 - **A read-only fallback** goes through Mail Mgmt with the node SYSOP cookie: `GET /Mail/Header` (which creates an `M` + 12 hex key), then `POST /Mail/MsgDetails?KEY` with the message number as the body, then `GET /Mail/SaveMessage?KEY`, which returns plain text.
 - **Killing** is `GET /WebMail/WMDel/NUM?KEY` (needs sysop). Each kill rewrites the message database, which takes about 0.4 s or more per message. For thousands, the BBS command `K< SYSTEM` is much faster.
+- **Replies through LinBPQ's SMTP entry** don't look up the sender's home BBS for a bare callsign, so a reply to someone on another BBS must be addressed `CALL@BBS.#HIER.GBR.EURO`, or it waits on your BBS. The home BBS is in the bottom `R:` line of the original message.
 - **LinBPQ's SMTP server** is case-sensitive (`EHLO`, `DATA`, `QUIT` in capitals), and it doesn't undo dot-stuffing. Python's `smtplib` sends lower case, so drive the commands by hand.
 - **The Telnet log stores passwords in plain text.** Redact them before you show a log anywhere.
 - **Each page hit is a TCP connection,** and a line in the Telnet log. Poll the cheap things often and the rest on slow timers.
@@ -38,6 +39,7 @@ LinBPQ 6.0.24.71 and 6.0.25.41 builds. They may help anyone else scripting again
 1. `WMDel` before any `WM` view since LinBPQ started, because the WebMail message template is still NULL.
 2. `WM` for a message number that doesn't exist, or one that isn't yours to read (a sprintf argument mismatch).
 3. `SaveMessage` when no message has been selected.
+4. **The Web Terminal** (`WebSockTerm.html`). `HTTPcode.c` does `strcpy(conn->WebURL, &URL[4])` into a 32-byte `WebURL`, and the `WEBTERM` URL is always longer. Builds compiled with `_FORTIFY_SOURCE` (Debian/Hibbian packages) abort in `__strcpy_chk` every time, and you see "Websock Connection Lost". Unfortified builds just overflow quietly. It is still there in 6.0.26.1. The same URL also carries the user and password in plain text. Use `/Node/Terminal.html` or a plain Telnet session (the dashboard's Terminal tab) instead.
 
 So always view a message before killing it, only use numbers from a fresh list, and check that `MsgDetails` echoed the BID before calling `SaveMessage`.
 

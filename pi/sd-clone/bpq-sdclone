@@ -1,0 +1,208 @@
+#!/bin/bash
+# bpq-sdclone: copy the running Pi's SD card to the card in a USB SD reader, file by file
+# (rsync), so the spare card can be smaller than the boot card. The clone gets its own disk id
+# and its cmdline.txt/fstab are fixed to match, so it boots on its own.
+#
+#   sudo bpq-sdclone --list               show the disks; marks the boot card and the backup stick
+#   sudo bpq-sdclone --init /dev/sdX      remember that reader, ERASE its card, partition, clone
+#   sudo bpq-sdclone                      refresh the clone (the dashboard button runs this)
+#   sudo bpq-sdclone --status             one-line status
+#
+# The reader is remembered by its /dev/disk/by-id name (its serial), never by sda/sdb order.
+# It refuses the boot card, the BPQBACKUP stick, anything not on USB, and anything mounted.
+set -uo pipefail
+CONF=/etc/bpq-sdclone.conf
+STATE=/var/lib/bpq-sdclone
+MNT=/mnt/sdclone
+UNIT=${BPQ_UNIT:-linbpq}
+BPQ_DIR=${BPQ_DIR:-/opt/oarc/bpq}
+BPQ_CFG=${BPQ_CFG:-/etc/bpq32.cfg}
+BACKUP_LABEL=BPQBACKUP
+STOPPED=0
+LOGGING=0
+
+say() { echo "$*"; }
+note() { mkdir -p "$STATE"; echo "$*" > "$STATE/status"; }
+die() { echo "ERROR: $*"; [ "$LOGGING" = 1 ] && note "$(date '+%Y-%m-%d %H:%M') FAILED: $*"; exit 1; }
+[ "$(id -u)" = 0 ] || die "run with sudo"
+
+parent() { local p; p=$(lsblk -no PKNAME "$1" 2>/dev/null | head -1); if [ -n "$p" ]; then echo "/dev/$p"; else echo "$1"; fi; }
+ROOT_SRC=$(findmnt -no SOURCE /)
+ROOT_DISK=$(parent "$ROOT_SRC")
+[ -b "$ROOT_DISK" ] || die "can't work out which disk the Pi booted from"
+BOOT_DIR=/boot/firmware; mountpoint -q "$BOOT_DIR" || BOOT_DIR=/boot
+BOOT_SRC=$(findmnt -no SOURCE "$BOOT_DIR")
+BACKUP_DISKS=""
+for s in $(findmnt -no SOURCE /mnt/usbbackup 2>/dev/null) $(blkid -L "$BACKUP_LABEL" 2>/dev/null); do
+  BACKUP_DISKS="$BACKUP_DISKS $(parent "$s")"
+done
+
+part() { lsblk -rnpo NAME,TYPE "$1" | awk '$2=="part"{print $1}' | sed -n "${2}p"; }
+
+byid() {  # whole-disk /dev/disk/by-id/usb-* name for a /dev/sdX
+  local l
+  for l in /dev/disk/by-id/usb-*; do
+    case "$l" in *-part*) continue;; esac
+    [ "$(readlink -f "$l")" = "$1" ] && { echo "$l"; return; }
+  done
+}
+
+check_target() {  # refuse anything that is not clearly a card in a USB reader
+  local dev=$1 m
+  [ -b "$dev" ] || die "$dev is not a block device"
+  [ "$(lsblk -dno TYPE "$dev")" = disk ] || die "$dev is not a whole disk (give /dev/sdX, not /dev/sdX1)"
+  [ "$dev" = "$ROOT_DISK" ] && die "$dev is the boot card"
+  [ "$dev" = "$(parent "$BOOT_SRC")" ] && die "$dev holds the running boot partition"
+  for m in $BACKUP_DISKS; do [ "$dev" = "$m" ] && die "$dev is the $BACKUP_LABEL backup stick"; done
+  grep -qx "$BACKUP_LABEL" <<<"$(lsblk -rno LABEL "$dev")" && die "$dev has a $BACKUP_LABEL partition"
+  [ "$(lsblk -dno TRAN "$dev")" = usb ] || die "$dev is not a USB device"
+  [ "$(lsblk -bdno SIZE "$dev")" -gt 0 ] || die "no card in the reader ($dev shows 0 bytes)"
+  # the desktop may have auto-mounted the card under /media: unmount that, refuse anything else
+  while read -r p mp; do
+    [ -n "$mp" ] || continue
+    case "$mp" in
+      /media/*|/run/media/*) umount "$p" && say "unmounted $p from $mp" || die "could not unmount $p ($mp)";;
+      "$MNT"/*|"$MNT") umount -R "$MNT" 2>/dev/null || true;;
+      *) die "$p is mounted on $mp";;
+    esac
+  done < <(lsblk -rnpo NAME,MOUNTPOINT "$dev" | awk 'NR>1')
+}
+
+target_dev() {
+  [ -f "$CONF" ] || die "not set up yet: run sudo bpq-sdclone --list, then sudo bpq-sdclone --init /dev/sdX"
+  # shellcheck disable=SC1090
+  . "$CONF"
+  [ -e "${TARGET_ID:-}" ] || die "the SD reader ($TARGET_ID) is not plugged in"
+  DEV=$(readlink -f "$TARGET_ID")
+}
+
+human() { numfmt --to=iec --suffix=B "$1" 2>/dev/null || echo "$1 bytes"; }
+
+list() {
+  say "Disks (the clone target must be the card in the USB SD reader):"
+  lsblk -e7,1 -o NAME,SIZE,TRAN,MODEL,LABEL,FSTYPE,MOUNTPOINT
+  say ""
+  local d tag
+  for d in $(lsblk -dnpo NAME -e7,1); do
+    case "$d" in /dev/zram*) continue;; esac
+    tag="candidate"
+    [ "$d" = "$ROOT_DISK" ] && tag="BOOT CARD - never"
+    for m in $BACKUP_DISKS; do [ "$d" = "$m" ] && tag="$BACKUP_LABEL backup stick - never"; done
+    [ "$tag" = candidate ] && [ "$(lsblk -dno TRAN "$d")" != usb ] && tag="not USB - refused"
+    [ "$tag" = candidate ] && [ "$(lsblk -bdno SIZE "$d")" = 0 ] && tag="USB reader, NO CARD"
+    say "  $d  $(lsblk -dno SIZE,MODEL "$d" | xargs)  ->  $tag"
+  done
+  [ -f "$CONF" ] && { . "$CONF"; say ""; say "Remembered reader: $TARGET_ID -> $(readlink -f "$TARGET_ID" 2>/dev/null || echo 'not plugged in')"; }
+}
+
+init() {
+  local dev=${1:-} yes=${2:-} id serial bsize tsize used need newid oldid start2 ans blab rlab
+  [ -n "$dev" ] || die "give the reader's disk, e.g. sudo bpq-sdclone --init /dev/sda (see --list)"
+  dev=$(readlink -f "$dev")
+  check_target "$dev"
+  id=$(byid "$dev"); [ -n "$id" ] || die "no /dev/disk/by-id/usb-* name for $dev"
+  bsize=$(lsblk -bdno SIZE "$BOOT_SRC")
+  tsize=$(lsblk -bdno SIZE "$dev")
+  used=$(df -B1 --output=used / | tail -1)
+  need=$(( used + used / 7 + bsize + 1073741824 ))
+  [ "$tsize" -gt "$need" ] || die "card is $(human "$tsize"); needs at least $(human "$need") (root uses $(human "$used"))"
+  say "Target: $dev = $id"
+  lsblk -o NAME,SIZE,MODEL,LABEL,FSTYPE "$dev"
+  say "Everything on this $(human "$tsize") card will be ERASED. Boot card ($ROOT_DISK) and backup stick are not touched."
+  if [ "$yes" != "--yes" ]; then
+    read -r -p "Type ERASE to go on: " ans < /dev/tty || ans=""
+    [ "$ans" = ERASE ] || die "cancelled, nothing changed"
+  fi
+  printf 'TARGET_ID=%q\n' "$id" > "$CONF"
+  # stop the desktop auto-mounting this reader's cards
+  serial=$(udevadm info -q property -n "$dev" | sed -n 's/^ID_SERIAL=//p')
+  if [ -n "$serial" ]; then
+    printf 'SUBSYSTEM=="block", ENV{ID_SERIAL}=="%s", ENV{UDISKS_IGNORE}="1"\n' "$serial" > /etc/udev/rules.d/90-bpq-sdclone.rules
+    udevadm control --reload 2>/dev/null || true
+  fi
+  oldid=$(blkid -p -s PTUUID -o value "$ROOT_DISK")
+  newid=$oldid; while [ "$newid" = "$oldid" ]; do newid=$(od -An -N4 -tx4 /dev/urandom | tr -d ' \n'); done
+  start2=$(( (8192 + bsize / 512 + 8191) / 8192 * 8192 ))
+  say "Partitioning (disk id $newid, boot $(human "$bsize"), root = rest)..."
+  wipefs -qa "$dev" || die "wipefs failed"
+  printf 'label: dos\nlabel-id: 0x%s\nunit: sectors\n\nstart=8192, size=%d, type=c\nstart=%d, type=83\n' \
+    "$newid" $(( bsize / 512 )) "$start2" | sfdisk -q --wipe always --wipe-partitions always "$dev" || die "sfdisk failed"
+  partprobe "$dev" 2>/dev/null || blockdev --rereadpt "$dev" 2>/dev/null || true
+  udevadm settle; sleep 2
+  blab=$(lsblk -no LABEL "$BOOT_SRC"); rlab=$(lsblk -no LABEL "$ROOT_SRC")
+  mkfs.vfat -F 32 -n "${blab:-bootfs}" "$(part "$dev" 1)" >/dev/null || die "mkfs.vfat failed"
+  mkfs.ext4 -F -q -L "${rlab:-rootfs}" "$(part "$dev" 2)" || die "mkfs.ext4 failed"
+  say "Card prepared. Now the first clone (5-20 minutes)."
+  clone
+}
+
+cleanup() {
+  sync
+  mountpoint -q "$MNT" && umount -R "$MNT"
+  if [ "$STOPPED" = 1 ]; then systemctl start "$UNIT"; STOPPED=0; fi
+}
+
+swap_id() {  # replace old id with new in the clone's fstab and cmdline.txt
+  [ -n "$1" ] && [ -n "$2" ] && [ "$1" != "$2" ] || return 0
+  sed -i "s/$1/$2/g" "$MNT/etc/fstab" "$MNT$BOOT_DIR/cmdline.txt"
+}
+
+clone() {
+  local dev p1 p2 rc t0 down oldid newid used tsize
+  LOGGING=1
+  exec 9>/run/bpq-sdclone.lock; flock -n 9 || die "a clone is already running"
+  target_dev; dev=$DEV; check_target "$dev"
+  p1=$(part "$dev" 1); p2=$(part "$dev" 2)
+  [ "$(blkid -p -s TYPE -o value "$p1" 2>/dev/null)" = vfat ] && [ "$(blkid -p -s TYPE -o value "$p2" 2>/dev/null)" = ext4 ] \
+    || die "card not prepared: run sudo bpq-sdclone --init $dev"
+  used=$(df -B1 --output=used / | tail -1); tsize=$(lsblk -bno SIZE "$p2")
+  [ "$tsize" -gt $(( used + used / 10 )) ] || die "root uses $(human "$used"), card root is only $(human "$tsize")"
+  trap cleanup EXIT
+  e2fsck -p "$p2" >/dev/null 2>&1
+  [ $? -le 1 ] || die "the card's root filesystem has errors; re-run --init"
+  mkdir -p "$MNT"; mount "$p2" "$MNT" || die "mount $p2 failed"
+  mkdir -p "$MNT$BOOT_DIR"; mount "$p1" "$MNT$BOOT_DIR" || die "mount $p1 failed"
+  t0=$(date +%s)
+  say "Copying the system to $dev (LinBPQ keeps running)..."
+  rsync -aHAXx --delete --numeric-ids --info=stats0 \
+    --exclude='/proc/*' --exclude='/sys/*' --exclude='/dev/*' --exclude='/run/*' --exclude='/tmp/*' \
+    --exclude='/mnt/*' --exclude='/media/*' --exclude='/lost+found' --exclude="$BOOT_DIR/*" \
+    --exclude='/var/swap' --exclude='/swapfile' --exclude='/var/tmp/*' / "$MNT/"
+  rc=$?; [ $rc = 0 ] || [ $rc = 24 ] || die "rsync of / failed ($rc)"
+  rsync -rt --delete --modify-window=2 "$BOOT_DIR/" "$MNT$BOOT_DIR/"
+  rc=$?; [ $rc = 0 ] || die "rsync of $BOOT_DIR failed ($rc)"
+  say "Stopping LinBPQ for the final mail/config copy..."
+  down=$(date +%s); systemctl stop "$UNIT"; STOPPED=1
+  rsync -aHAX --delete --numeric-ids "$BPQ_DIR/" "$MNT$BPQ_DIR/"; rc=$?
+  rsync -aHAX --numeric-ids "$BPQ_CFG" "$MNT$BPQ_CFG" || rc=$?
+  systemctl start "$UNIT"; STOPPED=0
+  say "LinBPQ was stopped for $(( $(date +%s) - down )) s; it is $(systemctl is-active "$UNIT")."
+  [ $rc = 0 ] || die "rsync of the LinBPQ data failed ($rc)"
+  # give the clone its own ids so it boots by itself and can't be mixed up with the boot card
+  oldid=$(blkid -p -s PTUUID -o value "$ROOT_DISK"); newid=$(blkid -p -s PTUUID -o value "$dev")
+  swap_id "PARTUUID=$oldid-" "PARTUUID=$newid-"
+  swap_id "$(blkid -s UUID -o value "$ROOT_SRC")" "$(blkid -p -s UUID -o value "$p2")"
+  swap_id "$(blkid -s UUID -o value "$BOOT_SRC")" "$(blkid -p -s UUID -o value "$p1")"
+  grep -q "$newid\|$(blkid -p -s UUID -o value "$p2")" "$MNT$BOOT_DIR/cmdline.txt" \
+    || die "could not point the clone's cmdline.txt at its own root (check root= in $BOOT_DIR/cmdline.txt)"
+  date '+%Y-%m-%d %H:%M:%S cloned from %H' > "$MNT/etc/bpq-sdclone-stamp"
+  cleanup; trap - EXIT
+  local msg; msg="$(date '+%Y-%m-%d %H:%M') OK: $(human "$used") to $(lsblk -dno MODEL "$dev" | xargs) $(human "$(lsblk -bdno SIZE "$dev")") card in $(( ($(date +%s) - t0) / 60 )) min"
+  note "$msg"
+  say "Clone OK. $msg"
+}
+
+status() {
+  if [ ! -f "$CONF" ]; then echo "not set up"; return; fi
+  . "$CONF"
+  local where; where=$( [ -e "$TARGET_ID" ] && echo "reader present" || echo "reader not plugged in")
+  echo "$where; last: $(cat "$STATE/status" 2>/dev/null || echo never)"
+}
+
+case "${1:-}" in
+  --list) list;;
+  --init) init "${2:-}" "${3:-}";;
+  --status) status;;
+  "") clone;;
+  *) sed -n '2,14p' "$0"; exit 2;;
+esac
